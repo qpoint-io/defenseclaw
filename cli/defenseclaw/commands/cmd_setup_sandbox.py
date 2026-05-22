@@ -83,6 +83,18 @@ def _write_backend_managed_file(cfg, path: str, content: str, mode: int = 0o644)
     return _sudo_write(content, path, mode=mode)
 
 
+def _read_backend_managed_json(cfg, path: str) -> dict | None:
+    """Read a backend-managed JSON file using the backend's ownership model."""
+
+    if _selected_sandbox_backend(cfg) == "qcontrol":
+        try:
+            with open(path) as f:
+                return _json.load(f)
+        except (OSError, _json.JSONDecodeError):
+            return None
+    return _sudo_read_json(path)
+
+
 def _sudo_read_json(path: str) -> dict | None:
     """Read a JSON file that may require sudo (e.g. inside /home/sandbox/)."""
     try:
@@ -374,7 +386,17 @@ def setup_sandbox(
 
     # 3. Read OpenClaw config (token resolution deferred to after pairing — step 9b).
     oc_config = os.path.join(sandbox_home, ".openclaw", "openclaw.json")
-    oc_json = _sudo_read_json(oc_config)
+    oc_json = _read_backend_managed_json(app.cfg, oc_config)
+    if oc_json is None and backend == "qcontrol":
+        _patch_openclaw_gateway(
+            oc_config,
+            openclaw_port,
+            existing_cfg={},
+            host_ip=runtime_network.guardrail_host,
+            bind=runtime_network.openclaw_bind,
+            backend=backend,
+        )
+        oc_json = _read_backend_managed_json(app.cfg, oc_config)
 
     # 4. Install policy template
     _install_policy_template(data_dir, policy)
@@ -398,6 +420,7 @@ def setup_sandbox(
             existing_cfg=oc_json,
             host_ip=runtime_network.guardrail_host,
             bind=runtime_network.openclaw_bind,
+            backend=backend,
         )
         click.echo(
             "    openclaw.json:        patched "
@@ -932,6 +955,7 @@ def _patch_openclaw_gateway(
     openclaw_config: str, port: int, *, existing_cfg: dict | None = None,
     host_ip: str = "10.200.0.1",
     bind: str = "lan",
+    backend: str = "native",
 ) -> bool:
     """Patch gateway port and bind into openclaw.json for sandbox mode.
 
@@ -960,7 +984,11 @@ def _patch_openclaw_gateway(
 
     content = _json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
 
-    if _needs_sudo():
+    if backend == "qcontrol":
+        os.makedirs(os.path.dirname(openclaw_config), exist_ok=True)
+        with open(openclaw_config, "w") as f:
+            f.write(content)
+    elif _needs_sudo():
         import tempfile
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
             tmp.write(content)
@@ -972,10 +1000,11 @@ def _patch_openclaw_gateway(
         with open(openclaw_config, "w") as f:
             f.write(content)
 
-    subprocess.run(
-        [*_sudo_prefix(), "chown", "sandbox:sandbox", openclaw_config],
-        capture_output=True, check=False,
-    )
+    if backend != "qcontrol":
+        subprocess.run(
+            [*_sudo_prefix(), "chown", "sandbox:sandbox", openclaw_config],
+            capture_output=True, check=False,
+        )
     return True
 
 

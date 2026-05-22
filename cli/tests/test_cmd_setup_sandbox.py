@@ -212,6 +212,50 @@ class TestSetupSandboxCommandQControl(unittest.TestCase):
         mock_generate_run.assert_called_once()
         mock_install_policy.assert_called_once()
 
+    @patch("platform.system", return_value="Darwin")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._install_policy_template")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._generate_launcher_scripts")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._generate_run_sandbox_script")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._generate_systemd_units")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._install_systemd_units")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._pre_pair_device", return_value=False)
+    @patch("defenseclaw.commands.cmd_setup_sandbox._stop_host_openclaw")
+    def test_qcontrol_setup_bootstraps_portable_openclaw_config(
+        self,
+        _mock_stop_host_openclaw,
+        _mock_pre_pair,
+        _mock_install_units,
+        _mock_generate_units,
+        _mock_generate_run,
+        _mock_generate_launchers,
+        _mock_install_policy,
+        _mock_system,
+    ):
+        cfg = default_config()
+        cfg.data_dir = self.tmp_dir
+        cfg.audit_db = os.path.join(self.tmp_dir, "audit.db")
+        cfg.openshell.backend = "qcontrol"
+        cfg.save()
+
+        app = AppContext()
+        app.cfg = cfg
+
+        result = self.runner.invoke(
+            setup_sandbox,
+            ["--non-interactive"],
+            obj=app,
+            env={"DEFENSECLAW_HOME": self.tmp_dir},
+        )
+
+        self.assertEqual(result.exit_code, 0, result.output + (result.stderr or ""))
+        oc_config = os.path.join(self.tmp_dir, "sandbox-home", ".openclaw", "openclaw.json")
+        self.assertTrue(os.path.isfile(oc_config))
+        with open(oc_config) as f:
+            written = json.load(f)
+        self.assertEqual(written["gateway"]["mode"], "local")
+        self.assertEqual(written["gateway"]["bind"], "loopback")
+        self.assertEqual(written["gateway"]["port"], 18789)
+
 
 class TestGenerateSystemdUnits(unittest.TestCase):
     def setUp(self):
@@ -502,6 +546,30 @@ class TestPatchOpenClawGateway(unittest.TestCase):
             written["models"]["providers"]["defenseclaw"]["baseUrl"],
             "http://127.0.0.1:4000",
         )
+
+    @patch("defenseclaw.commands.cmd_setup_sandbox.subprocess.run")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._needs_sudo", return_value=True)
+    def test_qcontrol_path_writes_directly_without_sudo(self, _mock_needs_sudo, mock_run):
+        path = "/tmp/dclaw-openclaw-qcontrol-empty.json"
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+
+        ok = _patch_openclaw_gateway(
+            path,
+            18789,
+            existing_cfg={},
+            host_ip="127.0.0.1",
+            bind="loopback",
+            backend="qcontrol",
+        )
+
+        self.assertTrue(ok)
+        self.assertTrue(os.path.isfile(path))
+        with open(path) as f:
+            written = json.load(f)
+        self.assertEqual(written["gateway"]["mode"], "local")
+        self.assertEqual(written["gateway"]["bind"], "loopback")
+        self.assertEqual(written["gateway"]["port"], 18789)
+        mock_run.assert_not_called()
 
 
 class TestGenerateRunSandboxScript(unittest.TestCase):
