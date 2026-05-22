@@ -24,7 +24,12 @@ import unittest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from defenseclaw.config import Config, GuardrailConfig, OpenShellConfig, default_config
-from defenseclaw.sandbox_backends import build_backend_inputs, resolve_policy_artifacts
+from defenseclaw.sandbox_backends import (
+    build_backend_inputs,
+    render_native_launcher_scripts,
+    render_native_systemd_units,
+    resolve_policy_artifacts,
+)
 
 
 class TestResolvePolicyArtifacts(unittest.TestCase):
@@ -90,3 +95,48 @@ class TestBuildBackendInputs(unittest.TestCase):
         self.assertEqual(inputs.backend_binary, "/opt/qcontrol/bin/qcontrol")
         self.assertTrue(inputs.host_networking)
         self.assertTrue(inputs.guardrail_enabled)
+
+
+class TestRenderNativeArtifacts(unittest.TestCase):
+    def _native_inputs(self, *, host_networking: bool = True, guardrail_enabled: bool = True):
+        cfg = default_config()
+        cfg.openshell = OpenShellConfig(mode="standalone", host_networking=host_networking)
+        cfg.guardrail = GuardrailConfig(enabled=guardrail_enabled, port=19101)
+        cfg.gateway.api_port = 18080
+        cfg.gateway.port = 18789
+        return build_backend_inputs(
+            cfg,
+            data_dir="/var/lib/defenseclaw",
+            sandbox_home="/home/sandbox",
+            host_ip="10.200.0.1",
+            sandbox_ip="10.200.0.2",
+            openclaw_binary="/usr/local/bin/openclaw",
+        )
+
+    def test_render_native_systemd_units(self):
+        units = render_native_systemd_units()
+
+        self.assertIn("openshell-sandbox.service", units)
+        self.assertIn("defenseclaw-sandbox.target", units)
+        self.assertIn("ExecStart=/usr/local/lib/defenseclaw/start-sandbox.sh", units["openshell-sandbox.service"])
+
+    def test_render_native_launchers_with_host_networking(self):
+        scripts, start_openclaw = render_native_launcher_scripts(self._native_inputs())
+
+        self.assertIn("pre-sandbox.sh", scripts)
+        self.assertIn("start-sandbox.sh", scripts)
+        self.assertIn("post-sandbox.sh", scripts)
+        self.assertIn("cleanup-sandbox.sh", scripts)
+        self.assertIn("openshell-sandbox", scripts["start-sandbox.sh"])
+        self.assertIn("mount --bind", scripts["start-sandbox.sh"])
+        self.assertIn("10.200.0.1", scripts["post-sandbox.sh"])
+        self.assertIn("getaddrinfo", start_openclaw)
+
+    def test_render_native_launchers_without_host_networking(self):
+        scripts, start_openclaw = render_native_launcher_scripts(
+            self._native_inputs(host_networking=False),
+        )
+
+        self.assertNotIn("mount --bind", scripts["start-sandbox.sh"])
+        self.assertNotIn("--dport 53", scripts["post-sandbox.sh"])
+        self.assertNotIn("getaddrinfo", start_openclaw)

@@ -18,6 +18,11 @@ from defenseclaw.commands.cmd_init_sandbox import (
     _sudo_prefix,
     _sudo_write,
 )
+from defenseclaw.sandbox_backends import (
+    build_backend_inputs,
+    render_native_launcher_scripts,
+    render_native_systemd_units,
+)
 from defenseclaw.context import AppContext, pass_ctx
 
 
@@ -977,42 +982,9 @@ def _generate_systemd_units(
     systemd_dir = os.path.join(data_dir, "systemd")
     os.makedirs(systemd_dir, exist_ok=True)
 
-    sandbox_unit = """[Unit]
-Description=OpenShell Sandbox (DefenseClaw-managed)
-Documentation=https://github.com/defenseclaw/defenseclaw
-After=network.target
-
-[Service]
-Type=exec
-ExecStartPre=/usr/local/lib/defenseclaw/pre-sandbox.sh
-ExecStart=/usr/local/lib/defenseclaw/start-sandbox.sh
-ExecStartPost=/usr/local/lib/defenseclaw/post-sandbox.sh
-ExecStopPost=/usr/local/lib/defenseclaw/cleanup-sandbox.sh
-
-Restart=always
-RestartSec=30
-RestartMaxDelaySec=120
-
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=openshell-sandbox
-
-[Install]
-WantedBy=defenseclaw-sandbox.target
-"""
-
-    target_unit = """[Unit]
-Description=DefenseClaw Sandbox
-Wants=openshell-sandbox.service
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-    with open(os.path.join(systemd_dir, "openshell-sandbox.service"), "w") as f:
-        f.write(sandbox_unit)
-    with open(os.path.join(systemd_dir, "defenseclaw-sandbox.target"), "w") as f:
-        f.write(target_unit)
+    for name, content in render_native_systemd_units().items():
+        with open(os.path.join(systemd_dir, name), "w") as f:
+            f.write(content)
 
 
 def _install_systemd_units(data_dir: str) -> bool:
@@ -1080,293 +1052,17 @@ def _generate_launcher_scripts(
     scripts_dir = os.path.join(data_dir, "scripts")
     os.makedirs(scripts_dir, exist_ok=True)
 
-    host_networking = cfg.openshell.host_networking
-    guardrail_enabled = cfg.guardrail.enabled
+    inputs = build_backend_inputs(
+        cfg,
+        data_dir=data_dir,
+        sandbox_home=sandbox_home,
+        host_ip=host_ip,
+        sandbox_ip=sandbox_ip,
+        openclaw_binary=_find_openclaw_binary(),
+    )
+    scripts, start_openclaw = render_native_launcher_scripts(inputs)
 
-    api_port = int(cfg.gateway.api_port)
-    guardrail_port = int(cfg.guardrail.port)
-    openclaw_port = int(cfg.gateway.port)
-
-    q_sandbox_home = shlex.quote(sandbox_home)
-    q_data_dir = shlex.quote(data_dir)
-    q_host_ip = shlex.quote(host_ip)
-
-    pre_sandbox = f"""#!/bin/bash
-set -euo pipefail
-
-SANDBOX_HOME={q_sandbox_home}
-OC_LINK="$SANDBOX_HOME/.openclaw"
-
-# Resolve the real OpenClaw home (follows symlink)
-if [ -L "$OC_LINK" ]; then
-    OC_REAL=$(readlink "$OC_LINK")
-else
-    OC_REAL="$OC_LINK"
-fi
-
-# Ensure parent directories are traversable (o+x) so the sandbox user
-# can follow the symlink. /root/ is typically 700 which blocks access.
-dir=$(dirname "$OC_REAL")
-while [ "$dir" != "/" ] && [ -n "$dir" ]; do
-    perms=$(stat -c %a "$dir" 2>/dev/null || echo "")
-    if [ -n "$perms" ]; then
-        other_x=$((perms % 10))
-        if [ $((other_x & 1)) -eq 0 ]; then
-            chmod o+x "$dir"
-            echo "Added o+x to $dir"
-        fi
-    fi
-    dir=$(dirname "$dir")
-done
-
-# Fix ownership — ensure sandbox user owns everything under OpenClaw home
-chown -R sandbox:sandbox "$OC_REAL" 2>/dev/null || true
-
-# Also fix /home/sandbox/.openclaw (the actual home dir, not just symlink target).
-# Node.js uses atomic writes (write-to-temp then rename) which bypass default
-# ACLs entirely, and explicit open(path, 0600) resets the ACL mask to ---.
-# Both patterns require a blanket fix-up on every startup.
-_fix_acls() {{
-    local target="$1"
-    [ -d "$target" ] || return 0
-    chown -R sandbox:sandbox "$target" 2>/dev/null || true
-    setfacl -R -m u:sandbox:rwX "$target" 2>/dev/null || true
-    setfacl -R -d -m u:sandbox:rwX "$target" 2>/dev/null || true
-    setfacl -R -m m::rwx "$target" 2>/dev/null || true
-    setfacl -R -d -m m::rwx "$target" 2>/dev/null || true
-}}
-
-if command -v setfacl >/dev/null 2>&1; then
-    _fix_acls "$OC_REAL"
-    # Sandbox home may differ from symlink target (e.g. /home/sandbox/.openclaw
-    # is a real dir while OC_REAL points to /root/.openclaw).
-    if [ "$SANDBOX_HOME/.openclaw" != "$OC_REAL" ] && [ -d "$SANDBOX_HOME/.openclaw" ]; then
-        _fix_acls "$SANDBOX_HOME/.openclaw"
-    fi
-    # Parent traversal via ACL (targeted — doesn't open /root to all users)
-    dir="$OC_REAL"
-    while [ "$dir" != "/" ] && [ -n "$dir" ]; do
-        dir=$(dirname "$dir")
-        setfacl -m u:sandbox:rx "$dir" 2>/dev/null || true
-    done
-fi
-
-for ns in $(ip netns list 2>/dev/null | grep -E 'sandbox|openshell' | awk '{{print $1}}'); do
-    ip netns delete "$ns" 2>/dev/null && echo "Cleaned orphan namespace: $ns"
-done
-
-for veth in $(ip link show 2>/dev/null | grep -oP 'veth-h-\\S+(?=@)'); do
-    ip link delete "$veth" 2>/dev/null && echo "Cleaned stale veth: $veth"
-done
-
-find "$SANDBOX_HOME/.openclaw/agents/" -name "*.lock" -delete 2>/dev/null || true
-
-if [ -f "$SANDBOX_HOME/.openclaw/gateway.pid" ]; then
-    pid=$(cat "$SANDBOX_HOME/.openclaw/gateway.pid")
-    if ! (kill -0 "$pid" 2>/dev/null && \\
-          grep -q openshell "/proc/$pid/cmdline" 2>/dev/null); then
-        rm -f "$SANDBOX_HOME/.openclaw/gateway.pid"
-        echo "Cleaned stale PID file (pid=$pid)"
-    fi
-fi
-"""
-
-    # start-sandbox.sh: conditionally mount resolv.conf for DNS
-    if host_networking:
-        start_sandbox_body = """\
-exec unshare --mount -- bash -c '
-    mount --bind '"$RESOLV_FILE"' /etc/resolv.conf
-    exec openshell-sandbox \\
-        --policy-rules '"$POLICY_REGO"' \\
-        --policy-data '"$POLICY_DATA"' \\
-        --log-level info \\
-        --timeout 0 \\
-        -w '"$SANDBOX_HOME"' \\
-        -- '"$SANDBOX_HOME"'/start-openclaw.sh
-'
-"""
-    else:
-        start_sandbox_body = f"""\
-exec openshell-sandbox \\
-    --policy-rules "$POLICY_REGO" \\
-    --policy-data "$POLICY_DATA" \\
-    --log-level info \\
-    --timeout 0 \\
-    -w {q_sandbox_home} \\
-    -- {q_sandbox_home}/start-openclaw.sh
-"""
-
-    start_sandbox = f"""#!/bin/bash
-set -euo pipefail
-
-DEFENSECLAW_DIR={q_data_dir}
-RESOLV_FILE="$DEFENSECLAW_DIR/sandbox-resolv.conf"
-POLICY_REGO="$DEFENSECLAW_DIR/openshell-policy.rego"
-POLICY_DATA="$DEFENSECLAW_DIR/openshell-policy.yaml"
-SANDBOX_HOME={q_sandbox_home}
-
-{start_sandbox_body}"""
-
-    # post-sandbox.sh: conditionally inject DNS and guardrail iptables rules
-    needs_iptables = host_networking or guardrail_enabled
-
-    if needs_iptables:
-        iptables_rules = ""
-
-        if host_networking:
-            iptables_rules += """
-for ns in $(grep '^nameserver' "$DEFENSECLAW_DIR/sandbox-resolv.conf" | awk '{print $2}'); do
-    $NSENTER iptables -I OUTPUT 1 -p udp -d "$ns" --dport 53 -j ACCEPT 2>/dev/null || true
-done
-"""
-
-        if guardrail_enabled:
-            iptables_rules += """
-$NSENTER iptables -I OUTPUT 1 -p tcp -d "$HOST_IP" --dport "$API_PORT" -j ACCEPT 2>/dev/null || true
-$NSENTER iptables -I OUTPUT 1 -p tcp -d "$HOST_IP" \\
-    --dport "$GUARDRAIL_PORT" -j ACCEPT 2>/dev/null || true
-"""
-
-        masquerade_block = ""
-        if host_networking:
-            masquerade_block = """
-# MASQUERADE DNS on the HOST side so responses from external nameservers
-# route back to the sandbox IP (10.200.0.x).  Scoped to UDP port 53 only —
-# all other sandbox traffic goes through the OPA proxy.
-iptables -t nat -C POSTROUTING -s 10.200.0.0/24 -p udp --dport 53 -j MASQUERADE 2>/dev/null || \\
-    iptables -t nat -A POSTROUTING -s 10.200.0.0/24 -p udp --dport 53 -j MASQUERADE 2>/dev/null || true
-
-# Allow DNAT from localhost to non-loopback addresses (required for UI forwarding).
-sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1 || true
-
-# Forward localhost:OPENCLAW_PORT to the sandbox so the UI is accessible
-# from the host without SSH tunneling. Only local processes can reach this
-# (OUTPUT chain, not PREROUTING).
-iptables -t nat -C OUTPUT -d 127.0.0.1 -p tcp --dport "$OPENCLAW_PORT" \\
-    -j DNAT --to-destination "$SANDBOX_IP:$OPENCLAW_PORT" 2>/dev/null || \\
-    iptables -t nat -A OUTPUT -d 127.0.0.1 -p tcp --dport "$OPENCLAW_PORT" \\
-    -j DNAT --to-destination "$SANDBOX_IP:$OPENCLAW_PORT" 2>/dev/null || true
-iptables -t nat -C POSTROUTING -d "$SANDBOX_IP" -p tcp --dport "$OPENCLAW_PORT" \\
-    -j MASQUERADE 2>/dev/null || \\
-    iptables -t nat -A POSTROUTING -d "$SANDBOX_IP" -p tcp --dport "$OPENCLAW_PORT" \\
-    -j MASQUERADE 2>/dev/null || true
-"""
-
-        post_sandbox = f"""#!/bin/bash
-set -euo pipefail
-
-DEFENSECLAW_DIR={q_data_dir}
-HOST_IP={q_host_ip}
-SANDBOX_IP={shlex.quote(sandbox_ip)}
-API_PORT={api_port}
-GUARDRAIL_PORT={guardrail_port}
-OPENCLAW_PORT={openclaw_port}
-
-# Wait for the veth pair to come up
-for i in $(seq 1 30); do
-    if ip addr show | grep -q "$HOST_IP"; then
-        break
-    fi
-    sleep 1
-done
-
-if ! ip addr show | grep -q "$HOST_IP"; then
-    echo "WARNING: veth pair not detected — openshell-sandbox manages networking internally" >&2
-fi
-
-# Resolve a command prefix for running iptables in the sandbox network
-# namespace.  Try 'ip netns exec' first (works on real Linux hosts where
-# openshell-sandbox registers the namespace under /var/run/netns/).  Fall
-# back to 'nsenter --target <pid> --net' which works even in Docker where
-# the namespace bind-mount may not be visible.
-NSENTER=""
-
-NS=$(ip netns list 2>/dev/null | grep -E 'sandbox|openshell' | awk '{{print $1}}' | head -1)
-if [ -n "$NS" ] && ip netns exec "$NS" true 2>/dev/null; then
-    NSENTER="ip netns exec $NS"
-else
-    for pid in $(pgrep -f openshell-sandbox 2>/dev/null); do
-        child=$(pgrep -P "$pid" 2>/dev/null | head -1)
-        if [ -n "$child" ]; then
-            NSENTER="nsenter --target $child --net"
-            break
-        fi
-    done
-fi
-
-if [ -z "$NSENTER" ]; then
-    echo "NOTE: sandbox namespace not accessible — OPA proxy handles network policy"
-    exit 0
-fi
-{iptables_rules}
-echo "Injected iptables rules via $NSENTER"
-{masquerade_block}"""
-    else:
-        post_sandbox = """#!/bin/bash
-# No iptables rules needed (DNS override and guardrail both disabled)
-exit 0
-"""
-
-    cleanup_iptables = ""
-    if host_networking:
-        cleanup_iptables = f"""
-# Remove UI port forwarding rules
-iptables -t nat -D OUTPUT -d 127.0.0.1 -p tcp --dport {openclaw_port} \\
-    -j DNAT --to-destination {sandbox_ip}:{openclaw_port} 2>/dev/null || true
-iptables -t nat -D POSTROUTING -d {sandbox_ip} -p tcp --dport {openclaw_port} \\
-    -j MASQUERADE 2>/dev/null || true
-
-# Remove DNS MASQUERADE
-iptables -t nat -D POSTROUTING -s 10.200.0.0/24 -p udp --dport 53 -j MASQUERADE 2>/dev/null || true
-
-# Restore route_localnet
-sysctl -w net.ipv4.conf.all.route_localnet=0 >/dev/null 2>&1 || true
-"""
-
-    cleanup_sandbox = f"""#!/bin/bash
-{cleanup_iptables}
-for ns in $(ip netns list 2>/dev/null | grep -E 'sandbox|openshell' | awk '{{print $1}}'); do
-    ip netns delete "$ns" 2>/dev/null && echo "Cleaned orphan namespace: $ns"
-done
-
-for veth in $(ip link show 2>/dev/null | grep -oP 'veth-h-\\S+(?=@)'); do
-    ip link delete "$veth" 2>/dev/null && echo "Cleaned stale veth: $veth"
-done
-"""
-
-    # start-openclaw.sh: conditionally include DNS wait loop
-    if host_networking:
-        dns_wait = """\
-
-# Wait for DNS — iptables rules are injected by post-sandbox.sh after
-# the network namespace is created, so DNS may not work immediately.
-for i in $(seq 1 30); do
-    python3 -c "import socket; socket.getaddrinfo('api.telegram.org', 443)" 2>/dev/null && break
-    sleep 1
-done
-"""
-    else:
-        dns_wait = ""
-
-    openclaw_bin = _find_openclaw_binary()
-    q_openclaw_bin = shlex.quote(openclaw_bin)
-
-    start_openclaw = f"""#!/bin/bash
-set -euo pipefail
-
-export HTTPS_PROXY=http://{q_host_ip}:3128
-export HTTP_PROXY=http://{q_host_ip}:3128
-export NO_PROXY={q_host_ip}"${{NO_PROXY:+,$NO_PROXY}}"
-{dns_wait}
-exec {q_openclaw_bin} gateway run
-"""
-
-    for name, content in [
-        ("pre-sandbox.sh", pre_sandbox),
-        ("start-sandbox.sh", start_sandbox),
-        ("post-sandbox.sh", post_sandbox),
-        ("cleanup-sandbox.sh", cleanup_sandbox),
-    ]:
+    for name, content in scripts.items():
         path = os.path.join(scripts_dir, name)
         with open(path, "w") as f:
             f.write(content)
