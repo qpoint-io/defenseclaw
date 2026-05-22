@@ -7,10 +7,15 @@ import shutil
 import stat
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from click.testing import CliRunner
+from defenseclaw.config import default_config
+from defenseclaw.context import AppContext
 from defenseclaw.commands.cmd_setup_sandbox import (
     _backend_uses_native_host_ops,
+    _disable_sandbox,
     _ensure_qcontrol_sandbox_layout,
     _generate_launcher_scripts,
     _generate_resolv_conf,
@@ -20,6 +25,7 @@ from defenseclaw.commands.cmd_setup_sandbox import (
     _patch_openclaw_gateway,
     _pre_pair_device,
     _resolve_setup_sandbox_home,
+    setup_sandbox,
 )
 
 
@@ -134,6 +140,77 @@ class TestSandboxBackendHelpers(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.join(root, ".openclaw")))
         self.assertTrue(os.path.isdir(os.path.join(root, ".openclaw", "devices")))
         self.assertTrue(os.path.isdir(os.path.join(root, ".openclaw", "extensions")))
+
+
+class TestSetupSandboxCommandQControl(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix="dclaw-setup-qcontrol-")
+        self.runner = CliRunner()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    @patch("platform.system", return_value="Darwin")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._ensure_sudo_cache")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._validate_sandbox_prerequisites")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._ensure_qcontrol_sandbox_layout")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._install_policy_template")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._generate_launcher_scripts")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._generate_run_sandbox_script")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._generate_systemd_units")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._install_systemd_units")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._pre_pair_device", return_value=False)
+    @patch("defenseclaw.commands.cmd_setup_sandbox._stop_host_openclaw")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._install_guardrail_plugin_to_sandbox")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._fix_data_dir_ownership")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._sudo_read_json", return_value=None)
+    def test_qcontrol_setup_skips_native_host_ops_and_sudo(
+        self,
+        _mock_read_json,
+        mock_fix_ownership,
+        _mock_install_plugin,
+        _mock_stop_host_openclaw,
+        _mock_pre_pair,
+        mock_install_units,
+        mock_generate_units,
+        mock_generate_run,
+        mock_generate_launchers,
+        mock_install_policy,
+        mock_layout,
+        mock_validate_prereqs,
+        mock_ensure_sudo,
+        _mock_system,
+    ):
+        cfg = default_config()
+        cfg.data_dir = self.tmp_dir
+        cfg.audit_db = os.path.join(self.tmp_dir, "audit.db")
+        cfg.openshell.backend = "qcontrol"
+        cfg.save()
+
+        app = AppContext()
+        app.cfg = cfg
+
+        result = self.runner.invoke(
+            setup_sandbox,
+            ["--non-interactive"],
+            obj=app,
+            env={"DEFENSECLAW_HOME": self.tmp_dir},
+        )
+
+        self.assertEqual(result.exit_code, 0, result.output + (result.stderr or ""))
+        self.assertIn("systemd units:        skipped (qcontrol backend)", result.output)
+        self.assertIn("qcontrol backend configured (no native systemd setup required).", result.output)
+        self.assertIn(f"{self.tmp_dir}/scripts/run-sandbox.sh", result.output)
+        self.assertNotIn(f"sudo {self.tmp_dir}/scripts/run-sandbox.sh", result.output)
+        mock_ensure_sudo.assert_not_called()
+        mock_validate_prereqs.assert_not_called()
+        mock_layout.assert_called_once()
+        mock_generate_units.assert_not_called()
+        mock_install_units.assert_not_called()
+        mock_fix_ownership.assert_not_called()
+        mock_generate_launchers.assert_called_once()
+        mock_generate_run.assert_called_once()
+        mock_install_policy.assert_called_once()
 
 
 class TestGenerateSystemdUnits(unittest.TestCase):
@@ -464,6 +541,47 @@ class TestGenerateRunSandboxScript(unittest.TestCase):
         self.assertIn("_kill_strays /opt/qcontrol/bin/qcontrol", content)
         self.assertIn("http://127.0.0.1:18790/health", content)
         self.assertNotIn("namespace not created after 30s", content)
+
+
+class TestDisableSandboxBackendAware(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix="dclaw-disable-qcontrol-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    @patch("defenseclaw.commands.cmd_setup_sandbox._disable_systemd_units")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._remove_iptables_rules")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._restore_openclaw_ownership")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._restore_openclaw_gateway")
+    @patch("defenseclaw.commands.cmd_setup_sandbox.subprocess.run")
+    def test_qcontrol_disable_skips_native_teardown(
+        self,
+        mock_run,
+        mock_restore_gateway,
+        mock_restore_ownership,
+        mock_remove_iptables,
+        mock_disable_units,
+    ):
+        mock_run.return_value = SimpleNamespace(returncode=1)
+        cfg = default_config()
+        cfg.data_dir = self.tmp_dir
+        cfg.audit_db = os.path.join(self.tmp_dir, "audit.db")
+        cfg.openshell.mode = "standalone"
+        cfg.openshell.backend = "qcontrol"
+        cfg.gateway.host = "127.0.0.1"
+        cfg.save()
+
+        app = AppContext()
+        app.cfg = cfg
+
+        _disable_sandbox(app)
+
+        mock_disable_units.assert_not_called()
+        mock_remove_iptables.assert_not_called()
+        mock_restore_ownership.assert_not_called()
+        mock_restore_gateway.assert_not_called()
+        self.assertEqual(app.cfg.gateway.host, "127.0.0.1")
 
 
 
