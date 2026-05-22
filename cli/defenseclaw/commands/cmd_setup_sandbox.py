@@ -17,6 +17,7 @@ from defenseclaw.commands.cmd_init_sandbox import (
     _sudo_prefix,
     _sudo_write,
 )
+from defenseclaw.config import DEFAULT_SANDBOX_HOME
 from defenseclaw.sandbox_backends import (
     build_backend_inputs,
     render_launcher_scripts,
@@ -25,6 +26,49 @@ from defenseclaw.sandbox_backends import (
     resolve_runtime_network,
 )
 from defenseclaw.context import AppContext, pass_ctx
+
+
+def _selected_sandbox_backend(cfg) -> str:
+    """Return the configured sandbox backend, defaulting to native."""
+
+    if hasattr(cfg.openshell, "effective_backend"):
+        return cfg.openshell.effective_backend()
+    return getattr(cfg.openshell, "backend", "native") or "native"
+
+
+def _backend_uses_native_host_ops(backend: str) -> bool:
+    """Return True when the backend requires native Linux host orchestration."""
+
+    return backend == "native"
+
+
+def _resolve_setup_sandbox_home(cfg, sandbox_home: str | None) -> str:
+    """Resolve the sandbox home path used by sandbox setup."""
+
+    if sandbox_home:
+        return sandbox_home
+
+    configured = (
+        cfg.openshell.effective_sandbox_home()
+        if hasattr(cfg.openshell, "effective_sandbox_home")
+        else getattr(cfg.openshell, "sandbox_home", DEFAULT_SANDBOX_HOME) or DEFAULT_SANDBOX_HOME
+    )
+    if _selected_sandbox_backend(cfg) == "qcontrol" and configured == DEFAULT_SANDBOX_HOME:
+        return os.path.join(cfg.data_dir, "sandbox-home")
+    return configured
+
+
+def _ensure_qcontrol_sandbox_layout(sandbox_home: str) -> None:
+    """Create the minimum user-owned sandbox layout required for qcontrol."""
+
+    for rel in (
+        "",
+        ".openclaw",
+        ".openclaw/devices",
+        ".openclaw/extensions",
+        ".openclaw/agents",
+    ):
+        os.makedirs(os.path.join(sandbox_home, rel), exist_ok=True)
 
 
 def _sudo_read_json(path: str) -> dict | None:
@@ -230,6 +274,7 @@ def setup_sandbox(
         from defenseclaw.logger import Logger
         app.store = Store(app.cfg.audit_db)
         app.logger = Logger(app.store, app.cfg.splunk)
+    backend = _selected_sandbox_backend(app.cfg)
 
     connector = (app.cfg.guardrail.connector or "openclaw").lower()
     if connector != "openclaw" and not disable:
@@ -242,11 +287,12 @@ def setup_sandbox(
         raise SystemExit(1)
 
     if disable:
-        _ensure_sudo_cache()
+        if _backend_uses_native_host_ops(backend):
+            _ensure_sudo_cache()
         _disable_sandbox(app)
         return
 
-    if platform.system() != "Linux":
+    if _backend_uses_native_host_ops(backend) and platform.system() != "Linux":
         click.echo("  ERROR: Sandbox mode requires Linux.", err=True)
         raise SystemExit(1)
 
@@ -260,11 +306,11 @@ def setup_sandbox(
     # Codex-only host.
     _validate_sandbox_connector(app.cfg)
 
-    _ensure_sudo_cache()
+    if _backend_uses_native_host_ops(backend):
+        _ensure_sudo_cache()
 
-    sandbox_home = sandbox_home or app.cfg.openshell.effective_sandbox_home()
+    sandbox_home = _resolve_setup_sandbox_home(app.cfg, sandbox_home)
     data_dir = app.cfg.data_dir
-    backend = app.cfg.openshell.effective_backend()
     runtime_network = resolve_runtime_network(
         backend,
         host_ip=host_ip,
@@ -275,7 +321,10 @@ def setup_sandbox(
     ux.section("Configuring sandbox mode")
 
     # 1. Validate prerequisites
-    _validate_sandbox_prerequisites(sandbox_home)
+    if _backend_uses_native_host_ops(backend):
+        _validate_sandbox_prerequisites(sandbox_home)
+    else:
+        _ensure_qcontrol_sandbox_layout(sandbox_home)
 
     # 2. Configure DefenseClaw
     app.cfg.openshell.mode = "standalone"
@@ -344,8 +393,11 @@ def setup_sandbox(
         )
 
     # 7. Generate systemd unit files
-    _generate_systemd_units(data_dir, sandbox_home, host_ip, sandbox_ip, app.cfg)
-    click.echo(f"    systemd units:        generated in {data_dir}")
+    if _backend_uses_native_host_ops(backend):
+        _generate_systemd_units(data_dir, sandbox_home, host_ip, sandbox_ip, app.cfg)
+        click.echo(f"    systemd units:        generated in {data_dir}")
+    else:
+        click.echo("    systemd units:        skipped (qcontrol backend)")
 
     # 8. Generate launcher scripts
     _generate_launcher_scripts(data_dir, sandbox_home, host_ip, sandbox_ip, app.cfg)
@@ -387,22 +439,24 @@ def setup_sandbox(
     #     user.  Restore sandbox ownership so the OpenClaw process can
     #     read/write them.  Also ensure parent directories (e.g. /root/) have
     #     o+x so the sandbox user can follow the symlink to the real OpenClaw home.
-    oc_target = os.path.realpath(os.path.join(sandbox_home, ".openclaw"))
-    try:
-        subprocess.run(
-            [*_sudo_prefix(), "chown", "-R", "sandbox:sandbox", oc_target],
-            capture_output=True, check=False,
-        )
-    except FileNotFoundError:
-        pass
+    if _backend_uses_native_host_ops(backend):
+        oc_target = os.path.realpath(os.path.join(sandbox_home, ".openclaw"))
+        try:
+            subprocess.run(
+                [*_sudo_prefix(), "chown", "-R", "sandbox:sandbox", oc_target],
+                capture_output=True, check=False,
+            )
+        except FileNotFoundError:
+            pass
 
-    from defenseclaw.commands.cmd_init_sandbox import _ensure_parent_traversal
-    _ensure_parent_traversal(oc_target)
+        from defenseclaw.commands.cmd_init_sandbox import _ensure_parent_traversal
+        _ensure_parent_traversal(oc_target)
 
     # 12. Add invoking user to sandbox group so the gateway watcher can
     #     observe skill/extension directories owned by sandbox:sandbox.
-    _add_user_to_sandbox_group()
-    _grant_watcher_acls(sandbox_home, app.cfg)
+    if _backend_uses_native_host_ops(backend):
+        _add_user_to_sandbox_group()
+        _grant_watcher_acls(sandbox_home, app.cfg)
 
     # 13. Save config
     app.cfg.save()
@@ -413,7 +467,7 @@ def setup_sandbox(
     _stop_host_openclaw()
 
     # 15. Install systemd units and launcher scripts (if systemd present)
-    has_systemd = shutil.which("systemctl") is not None
+    has_systemd = _backend_uses_native_host_ops(backend) and shutil.which("systemctl") is not None
     installed = _install_systemd_units(data_dir) if has_systemd else False
 
     # 16. Generate convenience run-sandbox.sh for non-systemd environments
@@ -421,7 +475,8 @@ def setup_sandbox(
 
     # 17. Fix data_dir ownership — files written by root (systemd units,
     #     scripts, config) should be owned by the invoking user.
-    _fix_data_dir_ownership(data_dir)
+    if _backend_uses_native_host_ops(backend):
+        _fix_data_dir_ownership(data_dir)
 
     ux.banner("Summary")
     ux.ok("Sandbox mode configured successfully.")
@@ -470,14 +525,23 @@ def setup_sandbox(
         click.echo(f"       {data_dir}/gateway.log")
         click.echo(f"       {data_dir}/gateway.jsonl  (structured verdicts/judge/lifecycle)")
     else:
-        ux.subhead("No systemd detected (container/minimal environment).")
+        if _backend_uses_native_host_ops(backend):
+            ux.subhead("No systemd detected (container/minimal environment).")
+        else:
+            ux.subhead("qcontrol backend configured (no native systemd setup required).")
         click.echo()
         ux.section("Next steps")
         click.echo("    1. Start the sandbox manually:")
-        click.echo(f"       sudo {data_dir}/scripts/run-sandbox.sh")
+        if _backend_uses_native_host_ops(backend):
+            click.echo(f"       sudo {data_dir}/scripts/run-sandbox.sh")
+        else:
+            click.echo(f"       {data_dir}/scripts/run-sandbox.sh")
         click.echo()
         click.echo("  Stop:")
-        click.echo(f"       sudo {data_dir}/scripts/run-sandbox.sh stop")
+        if _backend_uses_native_host_ops(backend):
+            click.echo(f"       sudo {data_dir}/scripts/run-sandbox.sh stop")
+        else:
+            click.echo(f"       {data_dir}/scripts/run-sandbox.sh stop")
         click.echo()
         click.echo("  Logs:")
         click.echo(f"       {data_dir}/gateway.log")
@@ -577,6 +641,7 @@ def _restore_openclaw_ownership(data_dir: str, sandbox_home: str) -> None:
 
 def _disable_sandbox(app: AppContext) -> None:
     """Revert to host mode: restore OpenClaw ownership, clean up symlink, reset config."""
+    backend = _selected_sandbox_backend(app.cfg)
     sandbox_home = app.cfg.openshell.effective_sandbox_home()
 
     # Capture current sandbox IPs/port before resetting config.
@@ -587,10 +652,11 @@ def _disable_sandbox(app: AppContext) -> None:
     openclaw_port = int(app.cfg.gateway.port)
 
     # 1. Stop and disable systemd units
-    _disable_systemd_units()
+    if _backend_uses_native_host_ops(backend):
+        _disable_systemd_units()
 
     # 2. Remove iptables rules
-    if app.cfg.openshell.host_networking:
+    if _backend_uses_native_host_ops(backend) and app.cfg.openshell.host_networking:
         _remove_iptables_rules(sandbox_ip, openclaw_port)
 
     # 3. Restore gateway config in openclaw.json BEFORE removing the symlink
@@ -602,7 +668,8 @@ def _disable_sandbox(app: AppContext) -> None:
         _restore_openclaw_gateway(oc_config)
 
     # 4. Restore original OpenClaw ownership and remove symlink
-    _restore_openclaw_ownership(app.cfg.data_dir, sandbox_home)
+    if _backend_uses_native_host_ops(backend):
+        _restore_openclaw_ownership(app.cfg.data_dir, sandbox_home)
 
     app.cfg.openshell.mode = ""
     app.cfg.gateway.host = "127.0.0.1"

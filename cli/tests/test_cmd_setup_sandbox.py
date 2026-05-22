@@ -10,6 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from defenseclaw.commands.cmd_setup_sandbox import (
+    _backend_uses_native_host_ops,
+    _ensure_qcontrol_sandbox_layout,
     _generate_launcher_scripts,
     _generate_resolv_conf,
     _generate_run_sandbox_script,
@@ -17,6 +19,7 @@ from defenseclaw.commands.cmd_setup_sandbox import (
     _parse_host_resolv,
     _patch_openclaw_gateway,
     _pre_pair_device,
+    _resolve_setup_sandbox_home,
 )
 
 
@@ -93,9 +96,44 @@ class _MockGateway:
 
 class _MockCfg:
     def __init__(self):
+        self.data_dir = "/tmp/dclaw-mockcfg"
         self.gateway = _MockGateway()
         self.guardrail = _MockGuardrail()
         self.openshell = _MockOpenshell()
+
+
+class TestSandboxBackendHelpers(unittest.TestCase):
+    def test_backend_native_host_ops(self):
+        self.assertTrue(_backend_uses_native_host_ops("native"))
+        self.assertFalse(_backend_uses_native_host_ops("qcontrol"))
+
+    def test_qcontrol_default_home_moves_under_data_dir(self):
+        cfg = _MockCfg()
+        cfg.openshell.backend = "qcontrol"
+        cfg.openshell.sandbox_home = "/home/sandbox"
+
+        resolved = _resolve_setup_sandbox_home(cfg, None)
+
+        self.assertEqual(resolved, os.path.join(cfg.data_dir, "sandbox-home"))
+
+    def test_native_default_home_stays_linux_native(self):
+        cfg = _MockCfg()
+        cfg.openshell.backend = "native"
+        cfg.openshell.sandbox_home = "/home/sandbox"
+
+        resolved = _resolve_setup_sandbox_home(cfg, None)
+
+        self.assertEqual(resolved, "/home/sandbox")
+
+    def test_ensure_qcontrol_sandbox_layout(self):
+        root = tempfile.mkdtemp(prefix="dclaw-qcontrol-layout-")
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+
+        _ensure_qcontrol_sandbox_layout(root)
+
+        self.assertTrue(os.path.isdir(os.path.join(root, ".openclaw")))
+        self.assertTrue(os.path.isdir(os.path.join(root, ".openclaw", "devices")))
+        self.assertTrue(os.path.isdir(os.path.join(root, ".openclaw", "extensions")))
 
 
 class TestGenerateSystemdUnits(unittest.TestCase):
@@ -407,6 +445,7 @@ class TestGenerateRunSandboxScript(unittest.TestCase):
 
         content = self._read_script()
         self.assertIn("Waiting for sandbox namespace", content)
+        self.assertIn("run-sandbox.sh requires root", content)
         self.assertIn("_kill_strays openshell-sandbox", content)
         self.assertIn("http://10.200.0.1:18790/health", content)
 
@@ -421,6 +460,7 @@ class TestGenerateRunSandboxScript(unittest.TestCase):
         content = self._read_script()
         self.assertIn("Waiting for qcontrol runtime", content)
         self.assertNotIn("Waiting for sandbox namespace", content)
+        self.assertNotIn("run-sandbox.sh requires root", content)
         self.assertIn("_kill_strays /opt/qcontrol/bin/qcontrol", content)
         self.assertIn("http://127.0.0.1:18790/health", content)
         self.assertNotIn("namespace not created after 30s", content)

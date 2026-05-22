@@ -29,6 +29,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from click.testing import CliRunner
 from defenseclaw.commands.cmd_init import init_cmd
+from defenseclaw.commands.cmd_init_sandbox import sandbox_init_cmd
+from defenseclaw.config import default_config
 from defenseclaw.connector_paths import KNOWN_CONNECTORS
 from defenseclaw.context import AppContext
 from defenseclaw.inventory.agent_discovery import AgentDiscovery, AgentSignal
@@ -1705,6 +1707,37 @@ class TestInitHITLFlags(unittest.TestCase):
         self.assertFalse(hilt["enabled"],
                          "no flag = no change; default_config() seeds enabled=False")
         self.assertEqual(hilt["min_severity"], "HIGH")
+
+
+class TestSandboxInitBackendAware(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix="dclaw-sandbox-init-")
+        self.runner = CliRunner()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    @patch("platform.system", return_value="Darwin")
+    @patch("defenseclaw.commands.cmd_init_sandbox.click.Context.invoke")
+    def test_qcontrol_backend_delegates_to_setup_without_linux_gate(self, mock_invoke, _mock_system):
+        cfg = default_config()
+        cfg.data_dir = self.tmp_dir
+        cfg.audit_db = os.path.join(self.tmp_dir, "audit.db")
+        cfg.openshell.backend = "qcontrol"
+        cfg.save()
+
+        app = AppContext()
+        app.cfg = cfg
+
+        result = self.runner.invoke(
+            sandbox_init_cmd,
+            obj=app,
+            env={"DEFENSECLAW_HOME": self.tmp_dir},
+        )
+
+        self.assertEqual(result.exit_code, 0, result.output + (result.stderr or ""))
+        self.assertNotIn("Sandbox mode requires Linux", result.output)
+        self.assertTrue(mock_invoke.called)
 
 
 if __name__ == "__main__":

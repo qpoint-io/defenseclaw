@@ -557,6 +557,7 @@ echo "==> Running post-start hook..."
 
 # 5. Start defenseclaw-gateway
 """
+        root_guard = ""
     else:
         stop_cleanup = """\
     # 4. Clean up network namespace and veth pairs
@@ -610,6 +611,12 @@ _fix_sandbox_acls() {
 }
 _fix_sandbox_acls &
 ACL_FIXER_PID=$!
+"""
+        root_guard = """
+if [ "$(id -u)" -ne 0 ]; then
+    echo "ERROR: run-sandbox.sh requires root" >&2
+    exit 1
+fi
 """
 
     return f"""#!/bin/bash
@@ -696,10 +703,7 @@ if [ "${{1:-}}" = "stop" ]; then
     exit 0
 fi
 
-if [ "$(id -u)" -ne 0 ]; then
-    echo "ERROR: run-sandbox.sh requires root" >&2
-    exit 1
-fi
+{root_guard}
 
 trap 'stop_sandbox; exit 0' EXIT INT TERM
 
