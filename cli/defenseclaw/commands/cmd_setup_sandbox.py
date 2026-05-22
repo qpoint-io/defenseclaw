@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json as _json
 import os
-import shlex
 import shutil
 import subprocess
 
@@ -21,6 +20,7 @@ from defenseclaw.commands.cmd_init_sandbox import (
 from defenseclaw.sandbox_backends import (
     build_backend_inputs,
     render_launcher_scripts,
+    render_run_sandbox_script,
     render_native_systemd_units,
     resolve_runtime_network,
 )
@@ -1098,191 +1098,30 @@ def _generate_run_sandbox_script(data_dir: str, host_ip: str, cfg) -> None:
     os.makedirs(scripts_dir, exist_ok=True)
 
     gateway_bin = shutil.which("defenseclaw-gateway") or "defenseclaw-gateway"
-    api_bind = host_ip
-    api_port = int(cfg.gateway.api_port)
-
-    q_gateway_bin = shlex.quote(gateway_bin)
-    q_api_bind = shlex.quote(api_bind)
-
-    script = f"""#!/bin/bash
-set -euo pipefail
-
-SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
-DATA_DIR="$(dirname "$SCRIPTS_DIR")"
-PIDFILE="$DATA_DIR/sandbox.pids"
-ACL_FIXER_PID=""
-
-# ---------------------------------------------------------------------------
-# kill_tree PID — recursively kill a process and all its descendants.
-# Walks children depth-first so leaves die before parents, preventing zombies
-# from being reparented to PID 1.
-# ---------------------------------------------------------------------------
-kill_tree() {{
-    local pid=$1 sig=${{2:-TERM}}
-    local children
-    children=$(ps -o pid= --ppid "$pid" 2>/dev/null || true)
-    for child in $children; do
-        kill_tree "$child" "$sig"
-    done
-    kill -"$sig" "$pid" 2>/dev/null || true
-}}
-
-stop_sandbox() {{
-    echo "Stopping sandbox processes..."
-
-    # 1. Kill the ACL fixer first (lightweight, no children)
-    if [ -n "$ACL_FIXER_PID" ] && kill -0 "$ACL_FIXER_PID" 2>/dev/null; then
-        kill "$ACL_FIXER_PID" 2>/dev/null || true
-        wait "$ACL_FIXER_PID" 2>/dev/null || true
-        echo "  stopped acl-fixer (pid $ACL_FIXER_PID)"
-    fi
-
-    # 2. Kill tracked processes and their entire process trees
-    if [ -f "$PIDFILE" ]; then
-        while read -r pid name; do
-            if kill -0 "$pid" 2>/dev/null; then
-                kill_tree "$pid" TERM
-                echo "  sent SIGTERM to $name tree (pid $pid)"
-            fi
-        done < "$PIDFILE"
-
-        # Give processes 3 seconds to exit gracefully
-        sleep 3
-
-        # Escalate to SIGKILL for anything still alive
-        while read -r pid name; do
-            if kill -0 "$pid" 2>/dev/null; then
-                kill_tree "$pid" KILL
-                echo "  sent SIGKILL to $name tree (pid $pid)"
-            fi
-        done < "$PIDFILE"
-
-        # Reap all children to prevent zombies
-        while read -r pid name; do
-            wait "$pid" 2>/dev/null || true
-        done < "$PIDFILE"
-
-        rm -f "$PIDFILE"
-    fi
-
-    # 3. Kill any orphaned sandbox-related processes not tracked in the PID file.
-    #    These can accumulate when previous runs used an older stop mechanism
-    #    or when the script was killed without cleanup.
-    _kill_strays() {{
-        local pat="$1"
-        local pids
-        pids=$(pgrep -f "$pat" 2>/dev/null || true)
-        for p in $pids; do
-            # Don't kill ourselves or our parent
-            [ "$p" = "$$" ] && continue
-            [ "$p" = "$PPID" ] && continue
-            kill "$p" 2>/dev/null && echo "  killed stray $pat (pid $p)"
-        done
-    }}
-    _kill_strays openshell-sandbox
-    _kill_strays defenseclaw-gateway
-    _kill_strays "openclaw$"
-    _kill_strays openclaw-gateway
-    _kill_strays "dmesg --follow"
-
-    # 4. Clean up network namespace and veth pairs
-    "$SCRIPTS_DIR/cleanup-sandbox.sh" 2>/dev/null || true
-
-    # 5. Reap any remaining background jobs (ACL fixer, etc.)
-    wait 2>/dev/null || true
-
-    echo "Sandbox stopped."
-}}
-
-if [ "${{1:-}}" = "stop" ]; then
-    stop_sandbox
-    exit 0
-fi
-
-if [ "$(id -u)" -ne 0 ]; then
-    echo "ERROR: run-sandbox.sh requires root" >&2
-    exit 1
-fi
-
-trap 'stop_sandbox; exit 0' EXIT INT TERM
-
-rm -f "$PIDFILE"
-
-# 1. Clean stale state
-echo "==> Cleaning stale state..."
-"$SCRIPTS_DIR/pre-sandbox.sh"
-
-# 2. Start openshell-sandbox in background
-echo "==> Starting openshell-sandbox..."
-"$SCRIPTS_DIR/start-sandbox.sh" &
-SANDBOX_PID=$!
-echo "$SANDBOX_PID openshell-sandbox" >> "$PIDFILE"
-echo "  openshell-sandbox started (pid $SANDBOX_PID)"
-
-# 3. Wait for sandbox namespace to appear
-echo "==> Waiting for sandbox namespace..."
-for i in $(seq 1 30); do
-    if ! kill -0 "$SANDBOX_PID" 2>/dev/null; then
-        echo "ERROR: openshell-sandbox exited prematurely" >&2
-        wait "$SANDBOX_PID" 2>/dev/null
-        exit 1
-    fi
-    if ip netns list 2>/dev/null | grep -qE 'sandbox|openshell'; then
-        break
-    fi
-    sleep 1
-done
-
-if ! ip netns list 2>/dev/null | grep -qE 'sandbox|openshell'; then
-    echo "ERROR: sandbox namespace not created after 30s" >&2
-    exit 1
-fi
-echo "  namespace ready"
-
-# 4. Inject iptables rules
-echo "==> Injecting iptables rules..."
-"$SCRIPTS_DIR/post-sandbox.sh"
-
-# 5. Start defenseclaw-gateway
-echo "==> Starting defenseclaw-gateway..."
-{q_gateway_bin} &
-GATEWAY_PID=$!
-echo "$GATEWAY_PID defenseclaw-gateway" >> "$PIDFILE"
-echo "  defenseclaw-gateway started (pid $GATEWAY_PID)"
-
-sleep 2
-
-# 6. Health check
-if curl -sf "http://{q_api_bind}:{api_port}/health" -o /dev/null 2>/dev/null; then
-    echo ""
-    echo "==> Sandbox is running"
-    echo "    sidecar health: http://{q_api_bind}:{api_port}/health"
-    echo "    stop with:      $SCRIPTS_DIR/run-sandbox.sh stop"
-    echo ""
-else
-    echo "WARNING: sidecar health check failed (http://{q_api_bind}:{api_port}/health)" >&2
-fi
-
-# 7. Background ACL fixer — OpenClaw uses atomic writes (write-to-temp then
-# rename) which bypass POSIX default ACLs, and explicit open(path, 0600)
-# resets the ACL mask to ---.  This loop periodically re-applies correct ACLs
-# so the sandbox user can always read/write OpenClaw config and extensions.
-_fix_sandbox_acls() {{
-    while kill -0 "$SANDBOX_PID" 2>/dev/null; do
-        sleep 5
-        for d in /root/.openclaw /home/sandbox/.openclaw; do
-            [ -d "$d" ] || continue
-            setfacl -R -m u:sandbox:rwX "$d" 2>/dev/null || true
-            setfacl -R -m m::rwx "$d" 2>/dev/null || true
-        done
-    done
-}}
-_fix_sandbox_acls &
-ACL_FIXER_PID=$!
-
-# Keep running until signalled
-wait
-"""
+    inputs = build_backend_inputs(
+        cfg,
+        data_dir=data_dir,
+        sandbox_home=cfg.openshell.effective_sandbox_home()
+        if hasattr(cfg.openshell, "effective_sandbox_home")
+        else getattr(cfg.openshell, "sandbox_home", "/home/sandbox") or "/home/sandbox",
+        host_ip=host_ip,
+        sandbox_ip=(
+            getattr(cfg.gateway, "host", "")
+            if getattr(cfg.gateway, "host", "") not in ("", "127.0.0.1", "localhost")
+            else "127.0.0.1"
+        ),
+        openclaw_binary=_find_openclaw_binary(),
+    )
+    runtime_network = resolve_runtime_network(
+        inputs.backend,
+        host_ip=host_ip,
+        sandbox_ip=inputs.sandbox_ip,
+    )
+    script = render_run_sandbox_script(
+        inputs,
+        gateway_bin=gateway_bin,
+        api_bind=runtime_network.guardrail_host,
+    )
 
     path = os.path.join(scripts_dir, "run-sandbox.sh")
     with open(path, "w") as f:

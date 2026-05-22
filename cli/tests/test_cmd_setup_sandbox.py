@@ -12,6 +12,7 @@ from unittest.mock import patch
 from defenseclaw.commands.cmd_setup_sandbox import (
     _generate_launcher_scripts,
     _generate_resolv_conf,
+    _generate_run_sandbox_script,
     _generate_systemd_units,
     _parse_host_resolv,
     _patch_openclaw_gateway,
@@ -386,6 +387,43 @@ class TestPatchOpenClawGateway(unittest.TestCase):
             written["models"]["providers"]["defenseclaw"]["baseUrl"],
             "http://127.0.0.1:4000",
         )
+
+
+class TestGenerateRunSandboxScript(unittest.TestCase):
+    def setUp(self):
+        self.data_dir = tempfile.mkdtemp(prefix="dclaw-run-script-test-")
+
+    def tearDown(self):
+        shutil.rmtree(self.data_dir, ignore_errors=True)
+
+    def _read_script(self):
+        with open(os.path.join(self.data_dir, "scripts", "run-sandbox.sh")) as f:
+            return f.read()
+
+    def test_native_run_script_waits_for_namespace(self):
+        cfg = _MockCfg()
+
+        _generate_run_sandbox_script(self.data_dir, "10.200.0.1", cfg)
+
+        content = self._read_script()
+        self.assertIn("Waiting for sandbox namespace", content)
+        self.assertIn("_kill_strays openshell-sandbox", content)
+        self.assertIn("http://10.200.0.1:18790/health", content)
+
+    def test_qcontrol_run_script_skips_namespace_wait(self):
+        cfg = _MockCfg()
+        cfg.openshell.backend = "qcontrol"
+        cfg.openshell.backend_binary = "/opt/qcontrol/bin/qcontrol"
+        cfg.gateway.host = "127.0.0.1"
+
+        _generate_run_sandbox_script(self.data_dir, "10.200.0.1", cfg)
+
+        content = self._read_script()
+        self.assertIn("Waiting for qcontrol runtime", content)
+        self.assertNotIn("Waiting for sandbox namespace", content)
+        self.assertIn("_kill_strays /opt/qcontrol/bin/qcontrol", content)
+        self.assertIn("http://127.0.0.1:18790/health", content)
+        self.assertNotIn("namespace not created after 30s", content)
 
 
 
