@@ -193,4 +193,8 @@ class TestRenderQControlArtifacts(unittest.TestCase):
         self.assertNotIn("openshell-sandbox", scripts["start-sandbox.sh"])
         self.assertEqual(scripts["post-sandbox.sh"].strip(), "#!/bin/bash\nexit 0")
         self.assertNotIn("HTTPS_PROXY", start_openclaw)
+        self.assertIn('export HOME="$SANDBOX_HOME"', start_openclaw)
+        self.assertIn('export OPENCLAW_HOME="$SANDBOX_HOME"', start_openclaw)
+        self.assertIn('export OPENCLAW_STATE_DIR="$OPENCLAW_STATE_ROOT"', start_openclaw)
+        self.assertIn('export OPENCLAW_CONFIG_PATH="$OPENCLAW_STATE_ROOT/openclaw.json"', start_openclaw)
         self.assertIn("openclaw gateway run", start_openclaw)
