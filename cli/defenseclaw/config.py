@@ -477,6 +477,7 @@ class ScannersConfig:
 
 
 DEFAULT_OPENSHELL_VERSION = "0.6.2"
+DEFAULT_OPENSHELL_BACKEND = "native"
 DEFAULT_SANDBOX_HOME = "/home/sandbox"
 
 
@@ -485,6 +486,8 @@ class OpenShellConfig:
     binary: str = "openshell"
     policy_dir: str = "/etc/openshell/policies"
     mode: str = ""
+    backend: str = DEFAULT_OPENSHELL_BACKEND
+    backend_binary: str = ""
     version: str = DEFAULT_OPENSHELL_VERSION
     sandbox_home: str = DEFAULT_SANDBOX_HOME
     auto_pair: bool | None = None
@@ -495,6 +498,16 @@ class OpenShellConfig:
 
     def effective_version(self) -> str:
         return self.version or DEFAULT_OPENSHELL_VERSION
+
+    def effective_backend(self) -> str:
+        return self.backend or DEFAULT_OPENSHELL_BACKEND
+
+    def effective_backend_binary(self) -> str:
+        if self.backend_binary:
+            return self.backend_binary
+        if self.effective_backend() == "qcontrol":
+            return "qcontrol"
+        return "openshell-sandbox"
 
     def effective_sandbox_home(self) -> str:
         return self.sandbox_home or DEFAULT_SANDBOX_HOME
@@ -1429,6 +1442,12 @@ def _config_to_dict(cfg: Config) -> dict[str, Any]:
         d.pop("notifications", None)
     if d.get("asset_policy") == _default_asset_policy_dict():
         d.pop("asset_policy", None)
+    openshell = d.get("openshell")
+    if isinstance(openshell, dict):
+        if openshell.get("backend", DEFAULT_OPENSHELL_BACKEND) == DEFAULT_OPENSHELL_BACKEND:
+            openshell.pop("backend", None)
+        if not openshell.get("backend_binary", ""):
+            openshell.pop("backend_binary", None)
     # Drop the registries: block when no sources are configured so an
     # operator-untouched config stays byte-identical after a load/save
     # round-trip. The block reappears the moment any source is added.
@@ -1967,6 +1986,8 @@ def _merge_openshell(raw: dict[str, Any] | None) -> OpenShellConfig:
         binary=raw.get("binary", "openshell"),
         policy_dir=raw.get("policy_dir", "/etc/openshell/policies"),
         mode=raw.get("mode", ""),
+        backend=raw.get("backend", DEFAULT_OPENSHELL_BACKEND),
+        backend_binary=raw.get("backend_binary", ""),
         version=raw.get("version", DEFAULT_OPENSHELL_VERSION),
         sandbox_home=raw.get("sandbox_home", DEFAULT_SANDBOX_HOME),
         auto_pair=auto_pair,

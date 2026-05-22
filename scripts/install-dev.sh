@@ -406,6 +406,12 @@ build_go_gateway() {
     log_step "Building Go Gateway Binary"
     
     cd "${REPO_ROOT}"
+
+    # Fresh clones do not have the embedded OpenClaw extension tree yet.
+    # Mirror the normal Makefile build path so go:embed always sees either
+    # a synced plugin bundle or the placeholder marker.
+    log_info "Syncing OpenClaw extension embed tree..."
+    make sync-openclaw-extension
     
     # Fetch dependencies
     log_info "Fetching Go dependencies..."
