@@ -71,6 +71,18 @@ def _ensure_qcontrol_sandbox_layout(sandbox_home: str) -> None:
         os.makedirs(os.path.join(sandbox_home, rel), exist_ok=True)
 
 
+def _write_backend_managed_file(cfg, path: str, content: str, mode: int = 0o644) -> bool:
+    """Write a backend-managed file using the backend's expected ownership model."""
+
+    if _selected_sandbox_backend(cfg) == "qcontrol":
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
+        os.chmod(path, mode)
+        return True
+    return _sudo_write(content, path, mode=mode)
+
+
 def _sudo_read_json(path: str) -> dict | None:
     """Read a JSON file that may require sudo (e.g. inside /home/sandbox/)."""
     try:
@@ -1155,7 +1167,7 @@ def _generate_launcher_scripts(
         os.chmod(path, 0o755)
 
     oc_script = os.path.join(sandbox_home, "start-openclaw.sh")
-    if not _sudo_write(start_openclaw, oc_script, mode=0o755):
+    if not _write_backend_managed_file(cfg, oc_script, start_openclaw, mode=0o755):
         click.echo(f"  WARNING: Could not write {oc_script}. Create it manually.", err=True)
 
 

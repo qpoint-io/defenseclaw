@@ -445,15 +445,13 @@ class TestQControlLauncherScripts(unittest.TestCase):
     def setUp(self):
         self.data_dir = tempfile.mkdtemp(prefix="dclaw-qcontrol-test-")
         self.sandbox_home = tempfile.mkdtemp(prefix="dclaw-qcontrol-home-")
-        self._sudo_patcher = _patch_no_sudo()
-        self._sudo_patcher.start()
 
     def tearDown(self):
-        self._sudo_patcher.stop()
         shutil.rmtree(self.data_dir, ignore_errors=True)
         shutil.rmtree(self.sandbox_home, ignore_errors=True)
 
-    def test_qcontrol_start_script_uses_rules_plus_data_mode(self):
+    @patch("defenseclaw.commands.cmd_setup_sandbox._sudo_write")
+    def test_qcontrol_start_script_uses_rules_plus_data_mode(self, mock_sudo_write):
         cfg = _MockCfg()
         cfg.openshell.backend = "qcontrol"
         cfg.openshell.backend_binary = "/opt/qcontrol/bin/qcontrol"
@@ -468,6 +466,8 @@ class TestQControlLauncherScripts(unittest.TestCase):
         self.assertIn("OPENSHELL_POLICY_RULES=", content)
         self.assertIn("OPENSHELL_POLICY_DATA=", content)
         self.assertNotIn("openshell-sandbox", content)
+        self.assertTrue(os.path.isfile(os.path.join(self.sandbox_home, "start-openclaw.sh")))
+        mock_sudo_write.assert_not_called()
 
 
 class TestPatchOpenClawGateway(unittest.TestCase):
