@@ -26,8 +26,10 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from defenseclaw.config import Config, GuardrailConfig, OpenShellConfig, default_config
 from defenseclaw.sandbox_backends import (
     build_backend_inputs,
+    render_launcher_scripts,
     render_native_launcher_scripts,
     render_native_systemd_units,
+    resolve_runtime_network,
     resolve_policy_artifacts,
 )
 
@@ -97,6 +99,30 @@ class TestBuildBackendInputs(unittest.TestCase):
         self.assertTrue(inputs.guardrail_enabled)
 
 
+class TestResolveRuntimeNetwork(unittest.TestCase):
+    def test_native_uses_virtual_ips(self):
+        runtime = resolve_runtime_network(
+            "native",
+            host_ip="10.200.0.1",
+            sandbox_ip="10.200.0.2",
+        )
+
+        self.assertEqual(runtime.gateway_host, "10.200.0.2")
+        self.assertEqual(runtime.guardrail_host, "10.200.0.1")
+        self.assertEqual(runtime.openclaw_bind, "lan")
+
+    def test_qcontrol_uses_loopback(self):
+        runtime = resolve_runtime_network(
+            "qcontrol",
+            host_ip="10.200.0.1",
+            sandbox_ip="10.200.0.2",
+        )
+
+        self.assertEqual(runtime.gateway_host, "127.0.0.1")
+        self.assertEqual(runtime.guardrail_host, "127.0.0.1")
+        self.assertEqual(runtime.openclaw_bind, "loopback")
+
+
 class TestRenderNativeArtifacts(unittest.TestCase):
     def _native_inputs(self, *, host_networking: bool = True, guardrail_enabled: bool = True):
         cfg = default_config()
@@ -140,3 +166,31 @@ class TestRenderNativeArtifacts(unittest.TestCase):
         self.assertNotIn("mount --bind", scripts["start-sandbox.sh"])
         self.assertNotIn("--dport 53", scripts["post-sandbox.sh"])
         self.assertNotIn("getaddrinfo", start_openclaw)
+
+
+class TestRenderQControlArtifacts(unittest.TestCase):
+    def test_render_qcontrol_launchers(self):
+        cfg = default_config()
+        cfg.openshell = OpenShellConfig(
+            mode="standalone",
+            backend="qcontrol",
+            backend_binary="/opt/qcontrol/bin/qcontrol",
+        )
+        inputs = build_backend_inputs(
+            cfg,
+            data_dir="/var/lib/defenseclaw",
+            sandbox_home="/home/sandbox",
+            host_ip="10.200.0.1",
+            sandbox_ip="10.200.0.2",
+            openclaw_binary="/usr/local/bin/openclaw",
+        )
+
+        scripts, start_openclaw = render_launcher_scripts(inputs)
+
+        self.assertIn("qcontrol run --plugins openshell --", scripts["start-sandbox.sh"])
+        self.assertIn("OPENSHELL_POLICY_RULES=", scripts["start-sandbox.sh"])
+        self.assertIn("OPENSHELL_POLICY_DATA=", scripts["start-sandbox.sh"])
+        self.assertNotIn("openshell-sandbox", scripts["start-sandbox.sh"])
+        self.assertEqual(scripts["post-sandbox.sh"].strip(), "#!/bin/bash\nexit 0")
+        self.assertNotIn("HTTPS_PROXY", start_openclaw)
+        self.assertIn("openclaw gateway run", start_openclaw)

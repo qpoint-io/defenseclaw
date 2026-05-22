@@ -20,8 +20,9 @@ from defenseclaw.commands.cmd_init_sandbox import (
 )
 from defenseclaw.sandbox_backends import (
     build_backend_inputs,
-    render_native_launcher_scripts,
+    render_launcher_scripts,
     render_native_systemd_units,
+    resolve_runtime_network,
 )
 from defenseclaw.context import AppContext, pass_ctx
 
@@ -263,6 +264,12 @@ def setup_sandbox(
 
     sandbox_home = sandbox_home or app.cfg.openshell.effective_sandbox_home()
     data_dir = app.cfg.data_dir
+    backend = app.cfg.openshell.effective_backend()
+    runtime_network = resolve_runtime_network(
+        backend,
+        host_ip=host_ip,
+        sandbox_ip=sandbox_ip,
+    )
 
     click.echo()
     ux.section("Configuring sandbox mode")
@@ -280,10 +287,10 @@ def setup_sandbox(
     if no_guardrail:
         app.cfg.guardrail.enabled = False
 
-    app.cfg.gateway.host = sandbox_ip
+    app.cfg.gateway.host = runtime_network.gateway_host
     app.cfg.gateway.port = openclaw_port
     if app.cfg.guardrail.enabled:
-        app.cfg.guardrail.host = host_ip
+        app.cfg.guardrail.host = runtime_network.guardrail_host
     app.cfg.gateway.watcher.enabled = True
     app.cfg.gateway.watcher.skill.enabled = True
     app.cfg.gateway.watcher.skill.take_action = True
@@ -292,11 +299,12 @@ def setup_sandbox(
     app.cfg.claw.config_file = os.path.join(sandbox_home, ".openclaw", "openclaw.json")
 
     click.echo(f"    {ux.bold('openshell.mode:')}       standalone")
+    click.echo(f"    {ux.bold('openshell.backend:')}    {backend}")
     click.echo(f"    {ux.bold('openshell.sandbox_home:')} {sandbox_home}")
     click.echo(f"    {ux.bold('openshell.host_networking:')} {app.cfg.openshell.host_networking}")
-    click.echo(f"    {ux.bold('gateway.host:')}         {sandbox_ip}")
+    click.echo(f"    {ux.bold('gateway.host:')}         {app.cfg.gateway.host}")
     if app.cfg.guardrail.enabled:
-        click.echo(f"    {ux.bold('guardrail.host:')}       {host_ip}")
+        click.echo(f"    {ux.bold('guardrail.host:')}       {app.cfg.guardrail.host}")
     else:
         click.echo(
             f"    {ux.bold('guardrail:')}            disabled (use 'defenseclaw setup guardrail' to enable)"
@@ -316,14 +324,24 @@ def setup_sandbox(
         _generate_resolv_conf(data_dir, dns)
         click.echo(f"    {ux.bold('dns nameservers:')}      {dns}")
     else:
+        dns_backend = "qcontrol" if backend == "qcontrol" else "openshell-sandbox"
         click.echo(
-            f"    {ux.bold('dns:')}                  managed by openshell-sandbox (host networking disabled)"
+            f"    {ux.bold('dns:')}                  managed by {dns_backend} (host networking disabled)"
         )
 
     # 6. Patch sandbox-side OpenClaw config (port + bind + guardrail baseUrl)
     if oc_json is not None:
-        _patch_openclaw_gateway(oc_config, openclaw_port, existing_cfg=oc_json, host_ip=host_ip)
-        click.echo(f"    openclaw.json:        patched (gateway.port={openclaw_port}, gateway.bind=lan)")
+        _patch_openclaw_gateway(
+            oc_config,
+            openclaw_port,
+            existing_cfg=oc_json,
+            host_ip=runtime_network.guardrail_host,
+            bind=runtime_network.openclaw_bind,
+        )
+        click.echo(
+            "    openclaw.json:        patched "
+            f"(gateway.port={openclaw_port}, gateway.bind={runtime_network.openclaw_bind})"
+        )
 
     # 7. Generate systemd unit files
     _generate_systemd_units(data_dir, sandbox_home, host_ip, sandbox_ip, app.cfg)
@@ -834,6 +852,7 @@ def _install_guardrail_plugin_to_sandbox(sandbox_home: str) -> None:
 def _patch_openclaw_gateway(
     openclaw_config: str, port: int, *, existing_cfg: dict | None = None,
     host_ip: str = "10.200.0.1",
+    bind: str = "lan",
 ) -> bool:
     """Patch gateway port and bind into openclaw.json for sandbox mode.
 
@@ -852,7 +871,7 @@ def _patch_openclaw_gateway(
     gw = cfg.setdefault("gateway", {})
     gw["mode"] = "local"
     gw["port"] = port
-    gw["bind"] = "lan"
+    gw["bind"] = bind
 
     dc_provider = cfg.get("models", {}).get("providers", {}).get("defenseclaw", {})
     if dc_provider and "baseUrl" in dc_provider:
@@ -1060,7 +1079,7 @@ def _generate_launcher_scripts(
         sandbox_ip=sandbox_ip,
         openclaw_binary=_find_openclaw_binary(),
     )
-    scripts, start_openclaw = render_native_launcher_scripts(inputs)
+    scripts, start_openclaw = render_launcher_scripts(inputs)
 
     for name, content in scripts.items():
         path = os.path.join(scripts_dir, name)

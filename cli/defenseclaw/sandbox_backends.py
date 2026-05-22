@@ -35,6 +35,15 @@ class SandboxBackendInputs:
     policy: OpenShellPolicyArtifacts
 
 
+@dataclass(frozen=True)
+class SandboxRuntimeNetwork:
+    """Backend-specific host/bind addresses for sandbox mode."""
+
+    gateway_host: str
+    guardrail_host: str
+    openclaw_bind: str
+
+
 def resolve_policy_artifacts(data_dir: str) -> OpenShellPolicyArtifacts:
     """Return the canonical OpenShell policy artifact paths under ``data_dir``."""
 
@@ -83,6 +92,28 @@ def build_backend_inputs(
         openclaw_port=int(cfg.gateway.port),
         openclaw_binary=openclaw_binary,
         policy=resolve_policy_artifacts(data_dir),
+    )
+
+
+def resolve_runtime_network(
+    backend: str,
+    *,
+    host_ip: str,
+    sandbox_ip: str,
+) -> SandboxRuntimeNetwork:
+    """Resolve backend-specific runtime addresses and bind mode."""
+
+    if backend == "qcontrol":
+        return SandboxRuntimeNetwork(
+            gateway_host="127.0.0.1",
+            guardrail_host="127.0.0.1",
+            openclaw_bind="loopback",
+        )
+
+    return SandboxRuntimeNetwork(
+        gateway_host=sandbox_ip,
+        guardrail_host=host_ip,
+        openclaw_bind="lan",
     )
 
 
@@ -413,3 +444,70 @@ exec {q_openclaw_bin} gateway run
         },
         start_openclaw,
     )
+
+
+def render_qcontrol_launcher_scripts(
+    inputs: SandboxBackendInputs,
+) -> tuple[dict[str, str], str]:
+    """Return qcontrol-based launcher scripts plus the OpenClaw entrypoint."""
+
+    q_sandbox_home = shlex.quote(inputs.sandbox_home)
+    q_policy_rego = shlex.quote(inputs.policy.rego_path)
+    q_policy_data = shlex.quote(inputs.policy.data_path)
+    q_backend_binary = shlex.quote(inputs.backend_binary)
+    q_openclaw_bin = shlex.quote(inputs.openclaw_binary)
+
+    pre_sandbox = f"""#!/bin/bash
+set -euo pipefail
+
+SANDBOX_HOME={q_sandbox_home}
+
+find "$SANDBOX_HOME/.openclaw/agents/" -name "*.lock" -delete 2>/dev/null || true
+
+if [ -f "$SANDBOX_HOME/.openclaw/gateway.pid" ]; then
+    pid=$(cat "$SANDBOX_HOME/.openclaw/gateway.pid")
+    if ! kill -0 "$pid" 2>/dev/null; then
+        rm -f "$SANDBOX_HOME/.openclaw/gateway.pid"
+        echo "Cleaned stale PID file (pid=$pid)"
+    fi
+fi
+"""
+
+    start_sandbox = f"""#!/bin/bash
+set -euo pipefail
+
+export OPENSHELL_POLICY_RULES={q_policy_rego}
+export OPENSHELL_POLICY_DATA={q_policy_data}
+
+exec {q_backend_binary} run --plugins openshell -- {q_sandbox_home}/start-openclaw.sh
+"""
+
+    noop = """#!/bin/bash
+exit 0
+"""
+
+    start_openclaw = f"""#!/bin/bash
+set -euo pipefail
+
+exec {q_openclaw_bin} gateway run
+"""
+
+    return (
+        {
+            "pre-sandbox.sh": pre_sandbox,
+            "start-sandbox.sh": start_sandbox,
+            "post-sandbox.sh": noop,
+            "cleanup-sandbox.sh": noop,
+        },
+        start_openclaw,
+    )
+
+
+def render_launcher_scripts(
+    inputs: SandboxBackendInputs,
+) -> tuple[dict[str, str], str]:
+    """Render launcher scripts for the selected sandbox backend."""
+
+    if inputs.backend == "qcontrol":
+        return render_qcontrol_launcher_scripts(inputs)
+    return render_native_launcher_scripts(inputs)

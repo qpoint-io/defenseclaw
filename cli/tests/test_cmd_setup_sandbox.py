@@ -14,6 +14,7 @@ from defenseclaw.commands.cmd_setup_sandbox import (
     _generate_resolv_conf,
     _generate_systemd_units,
     _parse_host_resolv,
+    _patch_openclaw_gateway,
     _pre_pair_device,
 )
 
@@ -72,6 +73,8 @@ class TestGenerateResolvConf(unittest.TestCase):
 
 class _MockOpenshell:
     def __init__(self):
+        self.backend = "native"
+        self.backend_binary = ""
         self.host_networking = True
 
 
@@ -320,6 +323,69 @@ class TestLauncherScriptConditionals(unittest.TestCase):
             content = f.read()
         self.assertNotIn("getaddrinfo", content)
         self.assertIn("openclaw gateway run", content)
+
+
+class TestQControlLauncherScripts(unittest.TestCase):
+    def setUp(self):
+        self.data_dir = tempfile.mkdtemp(prefix="dclaw-qcontrol-test-")
+        self.sandbox_home = tempfile.mkdtemp(prefix="dclaw-qcontrol-home-")
+        self._sudo_patcher = _patch_no_sudo()
+        self._sudo_patcher.start()
+
+    def tearDown(self):
+        self._sudo_patcher.stop()
+        shutil.rmtree(self.data_dir, ignore_errors=True)
+        shutil.rmtree(self.sandbox_home, ignore_errors=True)
+
+    def test_qcontrol_start_script_uses_rules_plus_data_mode(self):
+        cfg = _MockCfg()
+        cfg.openshell.backend = "qcontrol"
+        cfg.openshell.backend_binary = "/opt/qcontrol/bin/qcontrol"
+
+        _generate_launcher_scripts(
+            self.data_dir, self.sandbox_home, "10.200.0.1", "10.200.0.2", cfg,
+        )
+
+        with open(os.path.join(self.data_dir, "scripts", "start-sandbox.sh")) as f:
+            content = f.read()
+        self.assertIn("qcontrol run --plugins openshell --", content)
+        self.assertIn("OPENSHELL_POLICY_RULES=", content)
+        self.assertIn("OPENSHELL_POLICY_DATA=", content)
+        self.assertNotIn("openshell-sandbox", content)
+
+
+class TestPatchOpenClawGateway(unittest.TestCase):
+    def test_qcontrol_path_uses_loopback_bind_and_host(self):
+        self.addCleanup(lambda: os.path.exists("/tmp/dclaw-openclaw-qcontrol.json") and os.remove("/tmp/dclaw-openclaw-qcontrol.json"))
+        cfg = {
+            "gateway": {},
+            "models": {
+                "providers": {
+                    "defenseclaw": {
+                        "baseUrl": "http://localhost:4000",
+                    },
+                },
+            },
+        }
+
+        with patch("defenseclaw.commands.cmd_setup_sandbox._needs_sudo", return_value=False):
+            ok = _patch_openclaw_gateway(
+                "/tmp/dclaw-openclaw-qcontrol.json",
+                18789,
+                existing_cfg=cfg,
+                host_ip="127.0.0.1",
+                bind="loopback",
+            )
+
+        self.assertTrue(ok)
+        with open("/tmp/dclaw-openclaw-qcontrol.json") as f:
+            written = json.load(f)
+        self.assertEqual(written["gateway"]["bind"], "loopback")
+        self.assertEqual(written["gateway"]["port"], 18789)
+        self.assertEqual(
+            written["models"]["providers"]["defenseclaw"]["baseUrl"],
+            "http://127.0.0.1:4000",
+        )
 
 
 
