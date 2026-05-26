@@ -639,7 +639,9 @@ set -euo pipefail
 SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
 DATA_DIR="$(dirname "$SCRIPTS_DIR")"
 PIDFILE="$DATA_DIR/sandbox.pids"
+STOPFILE="$DATA_DIR/sandbox.stopping"
 ACL_FIXER_PID=""
+STOPPING=""
 
 # ---------------------------------------------------------------------------
 # kill_tree PID — recursively kill a process and all its descendants.
@@ -656,7 +658,25 @@ kill_tree() {{
     kill -"$sig" "$pid" 2>/dev/null || true
 }}
 
+track_pid() {{
+    local pid="$1" name="$2"
+    if [ -f "$STOPFILE" ]; then
+        return 0
+    fi
+    printf '%s %s\n' "$pid" "$name" >> "$PIDFILE" 2>/dev/null || true
+}}
+
 stop_sandbox() {{
+    if [ -f "$STOPFILE" ] && [ ! -f "$PIDFILE" ]; then
+        return 0
+    fi
+    if [ "$STOPPING" = "1" ]; then
+        return 0
+    fi
+    STOPPING="1"
+    : > "$STOPFILE"
+    trap - EXIT INT TERM
+
     echo "Stopping sandbox processes..."
 
     # 1. Kill the ACL fixer first (lightweight, no children)
@@ -668,12 +688,16 @@ stop_sandbox() {{
 
     # 2. Kill tracked processes and their entire process trees
     if [ -f "$PIDFILE" ]; then
+        local pid_snapshot
+        pid_snapshot="$(mktemp "$DATA_DIR/sandbox.pids.XXXXXX")"
+        cp "$PIDFILE" "$pid_snapshot" 2>/dev/null || true
+
         while read -r pid name; do
             if kill -0 "$pid" 2>/dev/null; then
                 kill_tree "$pid" TERM
                 echo "  sent SIGTERM to $name tree (pid $pid)"
             fi
-        done < "$PIDFILE"
+        done < "$pid_snapshot"
 
         sleep 3
 
@@ -682,12 +706,13 @@ stop_sandbox() {{
                 kill_tree "$pid" KILL
                 echo "  sent SIGKILL to $name tree (pid $pid)"
             fi
-        done < "$PIDFILE"
+        done < "$pid_snapshot"
 
         while read -r pid name; do
             wait "$pid" 2>/dev/null || true
-        done < "$PIDFILE"
+        done < "$pid_snapshot"
 
+        rm -f "$pid_snapshot"
         rm -f "$PIDFILE"
     fi
 
@@ -721,7 +746,7 @@ fi
 
 trap 'stop_sandbox; exit 0' EXIT INT TERM
 
-rm -f "$PIDFILE"
+rm -f "$PIDFILE" "$STOPFILE"
 
 # 1. Clean stale state
 echo "==> Cleaning stale state..."
@@ -731,7 +756,7 @@ echo "==> Cleaning stale state..."
 echo "==> Starting {runtime_label}..."
 "$SCRIPTS_DIR/start-sandbox.sh" &
 SANDBOX_PID=$!
-echo "$SANDBOX_PID {runtime_label}" >> "$PIDFILE"
+track_pid "$SANDBOX_PID" "{runtime_label}"
 echo "  {runtime_label} started (pid $SANDBOX_PID)"
 
 {start_wait}
@@ -739,7 +764,7 @@ echo "  {runtime_label} started (pid $SANDBOX_PID)"
 echo "==> Starting defenseclaw-gateway..."
 {q_gateway_bin} &
 GATEWAY_PID=$!
-echo "$GATEWAY_PID defenseclaw-gateway" >> "$PIDFILE"
+track_pid "$GATEWAY_PID" defenseclaw-gateway
 echo "  defenseclaw-gateway started (pid $GATEWAY_PID)"
 
 sleep 2

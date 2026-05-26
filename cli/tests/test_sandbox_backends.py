@@ -28,6 +28,7 @@ from defenseclaw.sandbox_backends import (
     build_backend_inputs,
     render_launcher_scripts,
     render_native_launcher_scripts,
+    render_run_sandbox_script,
     render_native_systemd_units,
     resolve_runtime_network,
     resolve_policy_artifacts,
@@ -198,3 +199,37 @@ class TestRenderQControlArtifacts(unittest.TestCase):
         self.assertIn('export OPENCLAW_STATE_DIR="$OPENCLAW_STATE_ROOT"', start_openclaw)
         self.assertIn('export OPENCLAW_CONFIG_PATH="$OPENCLAW_STATE_ROOT/openclaw.json"', start_openclaw)
         self.assertIn("openclaw gateway run", start_openclaw)
+
+    def test_render_qcontrol_run_script_uses_idempotent_stop(self):
+        cfg = default_config()
+        cfg.openshell = OpenShellConfig(
+            mode="standalone",
+            backend="qcontrol",
+            backend_binary="/opt/qcontrol/bin/qcontrol",
+        )
+        inputs = build_backend_inputs(
+            cfg,
+            data_dir="/var/lib/defenseclaw",
+            sandbox_home="/home/sandbox",
+            host_ip="10.200.0.1",
+            sandbox_ip="10.200.0.2",
+            openclaw_binary="/usr/local/bin/openclaw",
+        )
+
+        content = render_run_sandbox_script(
+            inputs,
+            gateway_bin="/usr/local/bin/defenseclaw-gateway",
+            api_bind="127.0.0.1",
+        )
+
+        self.assertIn('STOPPING=""', content)
+        self.assertIn('STOPFILE="$DATA_DIR/sandbox.stopping"', content)
+        self.assertIn('if [ -f "$STOPFILE" ]; then', content)
+        self.assertIn('printf \'%s %s\n\' "$pid" "$name" >> "$PIDFILE" 2>/dev/null || true', content)
+        self.assertIn('if [ -f "$STOPFILE" ] && [ ! -f "$PIDFILE" ]; then', content)
+        self.assertIn('if [ "$STOPPING" = "1" ]; then', content)
+        self.assertIn('STOPPING="1"', content)
+        self.assertIn(': > "$STOPFILE"', content)
+        self.assertIn("trap - EXIT INT TERM", content)
+        self.assertIn('pid_snapshot="$(mktemp "$DATA_DIR/sandbox.pids.XXXXXX")"', content)
+        self.assertIn('done < "$pid_snapshot"', content)
