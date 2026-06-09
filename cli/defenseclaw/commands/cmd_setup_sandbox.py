@@ -204,6 +204,63 @@ def _seed_qcontrol_openclaw_state(sandbox_home: str, source_home: str | None = N
     return f"seeded from {source_home} ({copied_keys} config keys, {copied_files} files)"
 
 
+def _detect_qcontrol_config_dir() -> str | None:
+    """Detect the operator's qcontrol config directory.
+
+    Mirrors OpenClaw home detection: prefer SUDO_USER's home when setup is run
+    through sudo, then the current user's home, then root.
+    """
+
+    import pwd as _pwd
+
+    candidates: list[str] = []
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user:
+        try:
+            pw = _pwd.getpwnam(sudo_user)
+            candidates.append(os.path.join(pw.pw_dir, ".config", "qcontrol"))
+        except KeyError:
+            pass
+
+    candidates.append(os.path.expanduser("~/.config/qcontrol"))
+    if os.path.exists("/root/.config/qcontrol"):
+        candidates.append("/root/.config/qcontrol")
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        resolved = os.path.realpath(candidate)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def _seed_qcontrol_config(sandbox_home: str, source_config_dir: str | None = None) -> str:
+    """Copy the operator's qcontrol config into the sandbox-local HOME."""
+
+    source_config_dir = (
+        os.path.expanduser(source_config_dir)
+        if source_config_dir
+        else _detect_qcontrol_config_dir()
+    )
+    if not source_config_dir:
+        return "skipped (host qcontrol config not found)"
+    if not os.path.isdir(source_config_dir):
+        return "skipped (host qcontrol config not found)"
+
+    dest_config_dir = os.path.join(sandbox_home, ".config", "qcontrol")
+    if _same_path(source_config_dir, dest_config_dir):
+        return "skipped (host and sandbox qcontrol config match)"
+
+    if os.path.exists(dest_config_dir):
+        shutil.rmtree(dest_config_dir)
+    os.makedirs(os.path.dirname(dest_config_dir), exist_ok=True)
+    shutil.copytree(source_config_dir, dest_config_dir)
+    return f"seeded from {source_config_dir}"
+
+
 def _write_backend_managed_file(cfg, path: str, content: str, mode: int = 0o644) -> bool:
     """Write a backend-managed file using the backend's expected ownership model."""
 
@@ -523,6 +580,10 @@ def setup_sandbox(
         click.echo(
             f"    {ux.bold('openclaw state:')}      "
             f"{_seed_qcontrol_openclaw_state(sandbox_home)}"
+        )
+        click.echo(
+            f"    {ux.bold('qcontrol config:')}     "
+            f"{_seed_qcontrol_config(sandbox_home)}"
         )
     oc_json = _read_backend_managed_json(app.cfg, oc_config)
     if oc_json is None and backend == "qcontrol":

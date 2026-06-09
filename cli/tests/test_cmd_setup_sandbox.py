@@ -24,6 +24,8 @@ from defenseclaw.commands.cmd_setup_sandbox import (
     _parse_host_resolv,
     _patch_openclaw_gateway,
     _pre_pair_device,
+    _detect_qcontrol_config_dir,
+    _seed_qcontrol_config,
     _resolve_setup_sandbox_home,
     _seed_qcontrol_openclaw_state,
     setup_sandbox,
@@ -188,6 +190,62 @@ class TestSeedQControlOpenClawState(unittest.TestCase):
         self.assertIn("skipped", result)
 
 
+class TestSeedQControlConfig(unittest.TestCase):
+    def setUp(self):
+        self.source_config = tempfile.mkdtemp(prefix="dclaw-host-qcontrol-")
+        self.sandbox_home = tempfile.mkdtemp(prefix="dclaw-qcontrol-home-")
+
+    def tearDown(self):
+        shutil.rmtree(self.source_config, ignore_errors=True)
+        shutil.rmtree(self.sandbox_home, ignore_errors=True)
+
+    def test_copies_host_qcontrol_config_into_sandbox_home(self):
+        os.makedirs(os.path.join(self.source_config, "profiles"), exist_ok=True)
+        with open(os.path.join(self.source_config, "config.toml"), "w") as f:
+            f.write("[qcontrol]\n")
+        with open(os.path.join(self.source_config, "profiles", "default.toml"), "w") as f:
+            f.write("name = \"default\"\n")
+
+        result = _seed_qcontrol_config(self.sandbox_home, self.source_config)
+
+        self.assertIn("seeded from", result)
+        dest = os.path.join(self.sandbox_home, ".config", "qcontrol")
+        self.assertTrue(os.path.isfile(os.path.join(dest, "config.toml")))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "profiles", "default.toml")))
+
+    def test_replaces_existing_sandbox_qcontrol_config(self):
+        dest = os.path.join(self.sandbox_home, ".config", "qcontrol")
+        os.makedirs(dest, exist_ok=True)
+        with open(os.path.join(dest, "stale.toml"), "w") as f:
+            f.write("stale = true\n")
+        with open(os.path.join(self.source_config, "config.toml"), "w") as f:
+            f.write("fresh = true\n")
+
+        _seed_qcontrol_config(self.sandbox_home, self.source_config)
+
+        self.assertFalse(os.path.exists(os.path.join(dest, "stale.toml")))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "config.toml")))
+
+    def test_skips_when_host_qcontrol_config_missing(self):
+        missing = os.path.join(self.source_config, "missing")
+
+        result = _seed_qcontrol_config(self.sandbox_home, missing)
+
+        self.assertIn("skipped", result)
+
+    def test_detect_prefers_sudo_user_qcontrol_config(self):
+        user_home = tempfile.mkdtemp(prefix="dclaw-sudo-user-home-")
+        self.addCleanup(lambda: shutil.rmtree(user_home, ignore_errors=True))
+        config_dir = os.path.join(user_home, ".config", "qcontrol")
+        os.makedirs(config_dir)
+
+        with patch.dict(os.environ, {"SUDO_USER": "demo-user"}, clear=False), \
+             patch("pwd.getpwnam", return_value=SimpleNamespace(pw_dir=user_home)):
+            detected = _detect_qcontrol_config_dir()
+
+        self.assertEqual(detected, config_dir)
+
+
 class _MockOpenshell:
     def __init__(self):
         self.backend = "native"
@@ -272,8 +330,10 @@ class TestSetupSandboxCommandQControl(unittest.TestCase):
     @patch("defenseclaw.commands.cmd_setup_sandbox._fix_data_dir_ownership")
     @patch("defenseclaw.commands.cmd_setup_sandbox._sudo_read_json", return_value=None)
     @patch("defenseclaw.commands.cmd_setup_sandbox._seed_qcontrol_openclaw_state", return_value="skipped (test)")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._seed_qcontrol_config", return_value="skipped (test)")
     def test_qcontrol_setup_skips_native_host_ops_and_sudo(
         self,
+        _mock_seed_qcontrol_config,
         _mock_seed_state,
         _mock_read_json,
         mock_fix_ownership,
@@ -330,8 +390,10 @@ class TestSetupSandboxCommandQControl(unittest.TestCase):
     @patch("defenseclaw.commands.cmd_setup_sandbox._pre_pair_device", return_value=False)
     @patch("defenseclaw.commands.cmd_setup_sandbox._stop_host_openclaw")
     @patch("defenseclaw.commands.cmd_setup_sandbox._seed_qcontrol_openclaw_state", return_value="skipped (test)")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._seed_qcontrol_config", return_value="skipped (test)")
     def test_qcontrol_setup_bootstraps_portable_openclaw_config(
         self,
+        _mock_seed_qcontrol_config,
         _mock_seed_state,
         _mock_stop_host_openclaw,
         _mock_pre_pair,
