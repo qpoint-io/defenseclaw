@@ -11,6 +11,7 @@ import click
 
 from defenseclaw import ux
 from defenseclaw.commands.cmd_init_sandbox import (
+    _detect_openclaw_home,
     _ensure_sudo_cache,
     _fix_data_dir_ownership,
     _needs_sudo,
@@ -69,6 +70,138 @@ def _ensure_qcontrol_sandbox_layout(sandbox_home: str) -> None:
         ".openclaw/agents",
     ):
         os.makedirs(os.path.join(sandbox_home, rel), exist_ok=True)
+
+
+def _same_path(left: str, right: str) -> bool:
+    """Return True when two paths resolve to the same location."""
+
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return os.path.abspath(left) == os.path.abspath(right)
+
+
+def _read_json_file(path: str) -> dict | None:
+    try:
+        with open(path) as f:
+            value = _json.load(f)
+    except (OSError, _json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _copy_file_if_present(src: str, dst: str, *, mode: int | None = None) -> bool:
+    if not os.path.isfile(src):
+        return False
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+    if mode is not None:
+        os.chmod(dst, mode)
+    return True
+
+
+def _filter_sandbox_openclaw_plugins(value: object) -> object:
+    """Remove host-specific DefenseClaw plugin paths from copied OpenClaw config."""
+
+    if not isinstance(value, dict):
+        return value
+
+    plugins = _json.loads(_json.dumps(value))
+    load = plugins.get("load")
+    if isinstance(load, dict):
+        paths = load.get("paths")
+        if isinstance(paths, list):
+            load["paths"] = [
+                path for path in paths
+                if not (isinstance(path, str) and "/extensions/defenseclaw" in path)
+            ]
+    entries = plugins.get("entries")
+    if isinstance(entries, dict):
+        entries.pop("defenseclaw", None)
+    allow = plugins.get("allow")
+    if isinstance(allow, list):
+        plugins["allow"] = [item for item in allow if item != "defenseclaw"]
+    return plugins
+
+
+def _seed_qcontrol_openclaw_state(sandbox_home: str, source_home: str | None = None) -> str:
+    """Seed qcontrol's sandbox-local OpenClaw state from the host install.
+
+    The native OpenShell path historically reused the real OpenClaw home through
+    a symlink. qcontrol uses an isolated state tree, so copy only the runnable
+    OpenClaw defaults/auth files needed for inference and keep sandbox-owned
+    gateway/MCP settings local.
+    """
+
+    source_home = source_home or _detect_openclaw_home()
+    if not source_home:
+        return "skipped (host OpenClaw not found)"
+
+    source_home = os.path.expanduser(source_home)
+    sandbox_openclaw = os.path.join(sandbox_home, ".openclaw")
+    if _same_path(source_home, sandbox_openclaw):
+        return "skipped (host and sandbox OpenClaw homes match)"
+
+    source_config = os.path.join(source_home, "openclaw.json")
+    source_json = _read_json_file(source_config)
+    if source_json is None:
+        return "skipped (host openclaw.json missing or invalid)"
+
+    dest_config = os.path.join(sandbox_openclaw, "openclaw.json")
+    dest_json = _read_json_file(dest_config) or {}
+    preserved_gateway = dest_json.get("gateway")
+    preserved_mcp = dest_json.get("mcp")
+
+    copied_keys = 0
+    for key in (
+        "agents",
+        "auth",
+        "models",
+        "plugins",
+        "tools",
+        "skills",
+        "hooks",
+        "session",
+    ):
+        if key not in source_json:
+            continue
+        dest_json[key] = (
+            _filter_sandbox_openclaw_plugins(source_json[key])
+            if key == "plugins"
+            else _json.loads(_json.dumps(source_json[key]))
+        )
+        copied_keys += 1
+
+    if preserved_gateway is not None:
+        dest_json["gateway"] = preserved_gateway
+    if preserved_mcp is not None:
+        dest_json["mcp"] = preserved_mcp
+
+    defaults = dest_json.get("agents", {}).get("defaults")
+    if isinstance(defaults, dict) and defaults.get("workspace"):
+        defaults["workspace"] = os.path.join(sandbox_openclaw, "workspace")
+
+    os.makedirs(os.path.dirname(dest_config), exist_ok=True)
+    with open(dest_config, "w") as f:
+        f.write(_json.dumps(dest_json, indent=2, ensure_ascii=False) + "\n")
+
+    source_agent = os.path.join(source_home, "agents", "main", "agent")
+    dest_agent = os.path.join(sandbox_openclaw, "agents", "main", "agent")
+    copied_files = 0
+    for filename in ("auth-profiles.json", "auth-state.json"):
+        if _copy_file_if_present(
+            os.path.join(source_agent, filename),
+            os.path.join(dest_agent, filename),
+            mode=0o600,
+        ):
+            copied_files += 1
+    if _copy_file_if_present(
+        os.path.join(source_agent, "models.json"),
+        os.path.join(dest_agent, "models.json"),
+    ):
+        copied_files += 1
+
+    return f"seeded from {source_home} ({copied_keys} config keys, {copied_files} files)"
 
 
 def _write_backend_managed_file(cfg, path: str, content: str, mode: int = 0o644) -> bool:
@@ -384,8 +517,13 @@ def setup_sandbox(
         )
     click.echo(f"    {ux.bold('claw.home_dir:')}        {app.cfg.claw.home_dir}")
 
-    # 3. Read OpenClaw config (token resolution deferred to after pairing — step 9b).
+    # 3. Seed and read OpenClaw config (token resolution deferred to after pairing — step 9b).
     oc_config = os.path.join(sandbox_home, ".openclaw", "openclaw.json")
+    if backend == "qcontrol":
+        click.echo(
+            f"    {ux.bold('openclaw state:')}      "
+            f"{_seed_qcontrol_openclaw_state(sandbox_home)}"
+        )
     oc_json = _read_backend_managed_json(app.cfg, oc_config)
     if oc_json is None and backend == "qcontrol":
         _patch_openclaw_gateway(

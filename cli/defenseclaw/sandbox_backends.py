@@ -476,10 +476,23 @@ fi
     start_sandbox = f"""#!/bin/bash
 set -euo pipefail
 
+SANDBOX_HOME={q_sandbox_home}
+OPENCLAW_STATE_ROOT="$SANDBOX_HOME/.openclaw"
+
+mkdir -p \
+    "$OPENCLAW_STATE_ROOT" \
+    "$OPENCLAW_STATE_ROOT/agents" \
+    "$OPENCLAW_STATE_ROOT/devices" \
+    "$OPENCLAW_STATE_ROOT/extensions"
+
 export OPENSHELL_POLICY_RULES={q_policy_rego}
 export OPENSHELL_POLICY_DATA={q_policy_data}
+export HOME="$SANDBOX_HOME"
+export OPENCLAW_HOME="$SANDBOX_HOME"
+export OPENCLAW_STATE_DIR="$OPENCLAW_STATE_ROOT"
+export OPENCLAW_CONFIG_PATH="$OPENCLAW_STATE_ROOT/openclaw.json"
 
-exec {q_backend_binary} run --plugins openshell -- {q_sandbox_home}/start-openclaw.sh
+exec {q_backend_binary} run --plugins openshell --adapter openclaw -- {q_openclaw_bin} gateway run
 """
 
     noop = """#!/bin/bash

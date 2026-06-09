@@ -188,9 +188,15 @@ class TestRenderQControlArtifacts(unittest.TestCase):
 
         scripts, start_openclaw = render_launcher_scripts(inputs)
 
-        self.assertIn("qcontrol run --plugins openshell --", scripts["start-sandbox.sh"])
+        self.assertIn("qcontrol run --plugins openshell --adapter openclaw --", scripts["start-sandbox.sh"])
+        self.assertIn("-- /usr/local/bin/openclaw gateway run", scripts["start-sandbox.sh"])
+        self.assertNotIn("start-openclaw.sh", scripts["start-sandbox.sh"])
         self.assertIn("OPENSHELL_POLICY_RULES=", scripts["start-sandbox.sh"])
         self.assertIn("OPENSHELL_POLICY_DATA=", scripts["start-sandbox.sh"])
+        self.assertIn('export HOME="$SANDBOX_HOME"', scripts["start-sandbox.sh"])
+        self.assertIn('export OPENCLAW_HOME="$SANDBOX_HOME"', scripts["start-sandbox.sh"])
+        self.assertIn('export OPENCLAW_STATE_DIR="$OPENCLAW_STATE_ROOT"', scripts["start-sandbox.sh"])
+        self.assertIn('export OPENCLAW_CONFIG_PATH="$OPENCLAW_STATE_ROOT/openclaw.json"', scripts["start-sandbox.sh"])
         self.assertNotIn("openshell-sandbox", scripts["start-sandbox.sh"])
         self.assertEqual(scripts["post-sandbox.sh"].strip(), "#!/bin/bash\nexit 0")
         self.assertNotIn("HTTPS_PROXY", start_openclaw)

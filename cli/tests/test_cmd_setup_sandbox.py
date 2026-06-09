@@ -25,6 +25,7 @@ from defenseclaw.commands.cmd_setup_sandbox import (
     _patch_openclaw_gateway,
     _pre_pair_device,
     _resolve_setup_sandbox_home,
+    _seed_qcontrol_openclaw_state,
     setup_sandbox,
 )
 
@@ -92,6 +93,99 @@ class TestOpenShellPolicyTemplates(unittest.TestCase):
 
         self.assertIn('host: "api.openai.com"', content)
         self.assertIn('host: "chatgpt.com"', content)
+
+
+class TestSeedQControlOpenClawState(unittest.TestCase):
+    def setUp(self):
+        self.source_home = tempfile.mkdtemp(prefix="dclaw-host-openclaw-")
+        self.sandbox_home = tempfile.mkdtemp(prefix="dclaw-qcontrol-home-")
+
+    def tearDown(self):
+        shutil.rmtree(self.source_home, ignore_errors=True)
+        shutil.rmtree(self.sandbox_home, ignore_errors=True)
+
+    def _write_json(self, path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(data, f)
+
+    def test_seeds_runtime_config_and_portable_auth(self):
+        self._write_json(
+            os.path.join(self.source_home, "openclaw.json"),
+            {
+                "agents": {
+                    "defaults": {
+                        "agentRuntime": {"id": "codex"},
+                        "model": {"primary": "openai-codex/gpt-5.5"},
+                        "workspace": os.path.join(self.source_home, "workspace"),
+                    }
+                },
+                "auth": {"profiles": {"openai-codex:user@example.com": {}}},
+                "plugins": {
+                    "allow": ["codex", "defenseclaw"],
+                    "entries": {"codex": {"enabled": True}, "defenseclaw": {"enabled": True}},
+                    "load": {
+                        "paths": [
+                            "/opt/openclaw/codex",
+                            os.path.join(self.source_home, "extensions", "defenseclaw"),
+                        ]
+                    },
+                },
+                "tools": {"profile": "coding"},
+            },
+        )
+        source_agent = os.path.join(self.source_home, "agents", "main", "agent")
+        self._write_json(
+            os.path.join(source_agent, "auth-profiles.json"),
+            {"version": 1, "profiles": {"openai-codex:user@example.com": {}}},
+        )
+        self._write_json(
+            os.path.join(source_agent, "auth-state.json"),
+            {"version": 1, "lastGood": {"openai-codex": "openai-codex:user@example.com"}},
+        )
+        self._write_json(
+            os.path.join(source_agent, "models.json"),
+            {"providers": {"openai-codex": {"models": []}}},
+        )
+
+        sandbox_config = os.path.join(self.sandbox_home, ".openclaw", "openclaw.json")
+        self._write_json(
+            sandbox_config,
+            {
+                "gateway": {"mode": "local", "port": 28789},
+                "mcp": {"servers": {"qcontrol": {"command": "qcontrol"}}},
+            },
+        )
+
+        result = _seed_qcontrol_openclaw_state(self.sandbox_home, self.source_home)
+
+        self.assertIn("seeded from", result)
+        with open(sandbox_config) as f:
+            written = json.load(f)
+        self.assertEqual(written["gateway"], {"mode": "local", "port": 28789})
+        self.assertEqual(written["mcp"], {"servers": {"qcontrol": {"command": "qcontrol"}}})
+        self.assertEqual(written["agents"]["defaults"]["agentRuntime"]["id"], "codex")
+        self.assertEqual(
+            written["agents"]["defaults"]["workspace"],
+            os.path.join(self.sandbox_home, ".openclaw", "workspace"),
+        )
+        self.assertEqual(written["plugins"]["allow"], ["codex"])
+        self.assertNotIn("defenseclaw", written["plugins"]["entries"])
+        self.assertEqual(written["plugins"]["load"]["paths"], ["/opt/openclaw/codex"])
+
+        dest_agent = os.path.join(self.sandbox_home, ".openclaw", "agents", "main", "agent")
+        self.assertTrue(os.path.isfile(os.path.join(dest_agent, "auth-profiles.json")))
+        self.assertTrue(os.path.isfile(os.path.join(dest_agent, "auth-state.json")))
+        self.assertTrue(os.path.isfile(os.path.join(dest_agent, "models.json")))
+        mode = stat.S_IMODE(os.stat(os.path.join(dest_agent, "auth-profiles.json")).st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_skips_when_host_openclaw_missing(self):
+        missing = os.path.join(self.source_home, "missing")
+
+        result = _seed_qcontrol_openclaw_state(self.sandbox_home, missing)
+
+        self.assertIn("skipped", result)
 
 
 class _MockOpenshell:
@@ -177,8 +271,10 @@ class TestSetupSandboxCommandQControl(unittest.TestCase):
     @patch("defenseclaw.commands.cmd_setup_sandbox._install_guardrail_plugin_to_sandbox")
     @patch("defenseclaw.commands.cmd_setup_sandbox._fix_data_dir_ownership")
     @patch("defenseclaw.commands.cmd_setup_sandbox._sudo_read_json", return_value=None)
+    @patch("defenseclaw.commands.cmd_setup_sandbox._seed_qcontrol_openclaw_state", return_value="skipped (test)")
     def test_qcontrol_setup_skips_native_host_ops_and_sudo(
         self,
+        _mock_seed_state,
         _mock_read_json,
         mock_fix_ownership,
         _mock_install_plugin,
@@ -233,8 +329,10 @@ class TestSetupSandboxCommandQControl(unittest.TestCase):
     @patch("defenseclaw.commands.cmd_setup_sandbox._install_systemd_units")
     @patch("defenseclaw.commands.cmd_setup_sandbox._pre_pair_device", return_value=False)
     @patch("defenseclaw.commands.cmd_setup_sandbox._stop_host_openclaw")
+    @patch("defenseclaw.commands.cmd_setup_sandbox._seed_qcontrol_openclaw_state", return_value="skipped (test)")
     def test_qcontrol_setup_bootstraps_portable_openclaw_config(
         self,
+        _mock_seed_state,
         _mock_stop_host_openclaw,
         _mock_pre_pair,
         _mock_install_units,
@@ -519,9 +617,13 @@ class TestQControlLauncherScripts(unittest.TestCase):
 
         with open(os.path.join(self.data_dir, "scripts", "start-sandbox.sh")) as f:
             content = f.read()
-        self.assertIn("qcontrol run --plugins openshell --", content)
+        self.assertIn("qcontrol run --plugins openshell --adapter openclaw --", content)
+        self.assertIn("openclaw gateway run", content)
+        self.assertNotIn("start-openclaw.sh", content)
         self.assertIn("OPENSHELL_POLICY_RULES=", content)
         self.assertIn("OPENSHELL_POLICY_DATA=", content)
+        self.assertIn('export HOME="$SANDBOX_HOME"', content)
+        self.assertIn('export OPENCLAW_CONFIG_PATH="$OPENCLAW_STATE_ROOT/openclaw.json"', content)
         self.assertNotIn("openshell-sandbox", content)
         self.assertTrue(os.path.isfile(os.path.join(self.sandbox_home, "start-openclaw.sh")))
         mock_sudo_write.assert_not_called()
