@@ -81,6 +81,19 @@ class TestGenerateResolvConf(unittest.TestCase):
         self.assertIn("nameserver", content)
 
 
+class TestOpenShellPolicyTemplates(unittest.TestCase):
+    def test_permissive_policy_allows_codex_chatgpt_backend(self):
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        policy_path = os.path.join(
+            repo_root, "policies", "openshell", "permissive-data.yaml"
+        )
+        with open(policy_path) as f:
+            content = f.read()
+
+        self.assertIn('host: "api.openai.com"', content)
+        self.assertIn('host: "chatgpt.com"', content)
+
+
 class _MockOpenshell:
     def __init__(self):
         self.backend = "native"

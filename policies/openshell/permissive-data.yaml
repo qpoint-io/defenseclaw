@@ -51,6 +51,9 @@ network_policies:
     - host: "api.openai.com"
       ports: [443]
       tls: skip
+    - host: "chatgpt.com"
+      ports: [443]
+      tls: skip
     - host: "api.anthropic.com"
       ports: [443]
       tls: skip
