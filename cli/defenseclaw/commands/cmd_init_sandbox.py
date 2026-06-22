@@ -106,10 +106,6 @@ def sandbox_init_cmd(app: AppContext) -> None:
 
     from defenseclaw.config import config_path, load
 
-    if platform.system() != "Linux":
-        click.echo("  ERROR: Sandbox mode requires Linux.", err=True)
-        raise SystemExit(1)
-
     if not os.path.exists(config_path()):
         click.echo("  ERROR: DefenseClaw is not initialized.", err=True)
         click.echo("         Run 'defenseclaw init' first.", err=True)
@@ -117,6 +113,11 @@ def sandbox_init_cmd(app: AppContext) -> None:
 
     cfg = app.cfg or load()
     app.cfg = cfg
+    backend = cfg.openshell.effective_backend()
+
+    if backend == "native" and platform.system() != "Linux":
+        click.echo("  ERROR: Sandbox mode requires Linux.", err=True)
+        raise SystemExit(1)
 
     connector = (cfg.guardrail.connector or "openclaw").lower()
     if connector != "openclaw":
@@ -127,6 +128,28 @@ def sandbox_init_cmd(app: AppContext) -> None:
             err=True,
         )
         raise SystemExit(1)
+
+    if backend == "qcontrol":
+        click.echo()
+        click.echo("  ── Sandbox ───────────────────────────────────────────")
+        click.echo()
+        click.echo("  Backend:       qcontrol")
+        click.echo("  Native sandbox init is not required for this backend.")
+        click.echo("  Delegating directly to 'defenseclaw sandbox setup'.")
+        click.echo()
+        from defenseclaw.commands.cmd_setup_sandbox import setup_sandbox
+        ctx = click.Context(setup_sandbox, parent=click.get_current_context())
+        ctx.invoke(setup_sandbox, sandbox_ip="127.0.0.1", host_ip="127.0.0.1",
+                   sandbox_home=None, openclaw_port=18789, dns="8.8.8.8,1.1.1.1",
+                   policy="default", no_auto_pair=False,
+                   no_host_networking=not cfg.openshell.host_networking,
+                   no_guardrail=not cfg.guardrail.enabled,
+                   disable=False, non_interactive=True)
+        if not app.store:
+            from defenseclaw.db import Store
+            store = Store(cfg.audit_db)
+            store.close()
+        return
 
     _ensure_sudo_cache()
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json as _json
 import os
-import shlex
 import shutil
 import subprocess
 
@@ -12,13 +11,278 @@ import click
 
 from defenseclaw import ux
 from defenseclaw.commands.cmd_init_sandbox import (
+    _detect_openclaw_home,
     _ensure_sudo_cache,
     _fix_data_dir_ownership,
     _needs_sudo,
     _sudo_prefix,
     _sudo_write,
 )
+from defenseclaw.config import DEFAULT_SANDBOX_HOME
+from defenseclaw.sandbox_backends import (
+    build_backend_inputs,
+    render_launcher_scripts,
+    render_run_sandbox_script,
+    render_native_systemd_units,
+    resolve_runtime_network,
+)
 from defenseclaw.context import AppContext, pass_ctx
+
+
+def _selected_sandbox_backend(cfg) -> str:
+    """Return the configured sandbox backend, defaulting to native."""
+
+    if hasattr(cfg.openshell, "effective_backend"):
+        return cfg.openshell.effective_backend()
+    return getattr(cfg.openshell, "backend", "native") or "native"
+
+
+def _backend_uses_native_host_ops(backend: str) -> bool:
+    """Return True when the backend requires native Linux host orchestration."""
+
+    return backend == "native"
+
+
+def _resolve_setup_sandbox_home(cfg, sandbox_home: str | None) -> str:
+    """Resolve the sandbox home path used by sandbox setup."""
+
+    if sandbox_home:
+        return sandbox_home
+
+    configured = (
+        cfg.openshell.effective_sandbox_home()
+        if hasattr(cfg.openshell, "effective_sandbox_home")
+        else getattr(cfg.openshell, "sandbox_home", DEFAULT_SANDBOX_HOME) or DEFAULT_SANDBOX_HOME
+    )
+    if _selected_sandbox_backend(cfg) == "qcontrol" and configured == DEFAULT_SANDBOX_HOME:
+        return os.path.join(cfg.data_dir, "sandbox-home")
+    return configured
+
+
+def _ensure_qcontrol_sandbox_layout(sandbox_home: str) -> None:
+    """Create the minimum user-owned sandbox layout required for qcontrol."""
+
+    for rel in (
+        "",
+        ".openclaw",
+        ".openclaw/devices",
+        ".openclaw/extensions",
+        ".openclaw/agents",
+    ):
+        os.makedirs(os.path.join(sandbox_home, rel), exist_ok=True)
+
+
+def _same_path(left: str, right: str) -> bool:
+    """Return True when two paths resolve to the same location."""
+
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return os.path.abspath(left) == os.path.abspath(right)
+
+
+def _read_json_file(path: str) -> dict | None:
+    try:
+        with open(path) as f:
+            value = _json.load(f)
+    except (OSError, _json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _copy_file_if_present(src: str, dst: str, *, mode: int | None = None) -> bool:
+    if not os.path.isfile(src):
+        return False
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+    if mode is not None:
+        os.chmod(dst, mode)
+    return True
+
+
+def _filter_sandbox_openclaw_plugins(value: object) -> object:
+    """Remove host-specific DefenseClaw plugin paths from copied OpenClaw config."""
+
+    if not isinstance(value, dict):
+        return value
+
+    plugins = _json.loads(_json.dumps(value))
+    load = plugins.get("load")
+    if isinstance(load, dict):
+        paths = load.get("paths")
+        if isinstance(paths, list):
+            load["paths"] = [
+                path for path in paths
+                if not (isinstance(path, str) and "/extensions/defenseclaw" in path)
+            ]
+    entries = plugins.get("entries")
+    if isinstance(entries, dict):
+        entries.pop("defenseclaw", None)
+    allow = plugins.get("allow")
+    if isinstance(allow, list):
+        plugins["allow"] = [item for item in allow if item != "defenseclaw"]
+    return plugins
+
+
+def _seed_qcontrol_openclaw_state(sandbox_home: str, source_home: str | None = None) -> str:
+    """Seed qcontrol's sandbox-local OpenClaw state from the host install.
+
+    The native OpenShell path historically reused the real OpenClaw home through
+    a symlink. qcontrol uses an isolated state tree, so copy only the runnable
+    OpenClaw defaults/auth files needed for inference and keep sandbox-owned
+    gateway/MCP settings local.
+    """
+
+    source_home = source_home or _detect_openclaw_home()
+    if not source_home:
+        return "skipped (host OpenClaw not found)"
+
+    source_home = os.path.expanduser(source_home)
+    sandbox_openclaw = os.path.join(sandbox_home, ".openclaw")
+    if _same_path(source_home, sandbox_openclaw):
+        return "skipped (host and sandbox OpenClaw homes match)"
+
+    source_config = os.path.join(source_home, "openclaw.json")
+    source_json = _read_json_file(source_config)
+    if source_json is None:
+        return "skipped (host openclaw.json missing or invalid)"
+
+    dest_config = os.path.join(sandbox_openclaw, "openclaw.json")
+    dest_json = _read_json_file(dest_config) or {}
+    preserved_gateway = dest_json.get("gateway")
+    preserved_mcp = dest_json.get("mcp")
+
+    copied_keys = 0
+    for key in (
+        "agents",
+        "auth",
+        "models",
+        "plugins",
+        "tools",
+        "skills",
+        "hooks",
+        "session",
+    ):
+        if key not in source_json:
+            continue
+        dest_json[key] = (
+            _filter_sandbox_openclaw_plugins(source_json[key])
+            if key == "plugins"
+            else _json.loads(_json.dumps(source_json[key]))
+        )
+        copied_keys += 1
+
+    if preserved_gateway is not None:
+        dest_json["gateway"] = preserved_gateway
+    if preserved_mcp is not None:
+        dest_json["mcp"] = preserved_mcp
+
+    defaults = dest_json.get("agents", {}).get("defaults")
+    if isinstance(defaults, dict) and defaults.get("workspace"):
+        defaults["workspace"] = os.path.join(sandbox_openclaw, "workspace")
+
+    os.makedirs(os.path.dirname(dest_config), exist_ok=True)
+    with open(dest_config, "w") as f:
+        f.write(_json.dumps(dest_json, indent=2, ensure_ascii=False) + "\n")
+
+    source_agent = os.path.join(source_home, "agents", "main", "agent")
+    dest_agent = os.path.join(sandbox_openclaw, "agents", "main", "agent")
+    copied_files = 0
+    for filename in ("auth-profiles.json", "auth-state.json"):
+        if _copy_file_if_present(
+            os.path.join(source_agent, filename),
+            os.path.join(dest_agent, filename),
+            mode=0o600,
+        ):
+            copied_files += 1
+    if _copy_file_if_present(
+        os.path.join(source_agent, "models.json"),
+        os.path.join(dest_agent, "models.json"),
+    ):
+        copied_files += 1
+
+    return f"seeded from {source_home} ({copied_keys} config keys, {copied_files} files)"
+
+
+def _detect_qcontrol_config_dir() -> str | None:
+    """Detect the operator's qcontrol config directory.
+
+    Mirrors OpenClaw home detection: prefer SUDO_USER's home when setup is run
+    through sudo, then the current user's home, then root.
+    """
+
+    import pwd as _pwd
+
+    candidates: list[str] = []
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user:
+        try:
+            pw = _pwd.getpwnam(sudo_user)
+            candidates.append(os.path.join(pw.pw_dir, ".config", "qcontrol"))
+        except KeyError:
+            pass
+
+    candidates.append(os.path.expanduser("~/.config/qcontrol"))
+    if os.path.exists("/root/.config/qcontrol"):
+        candidates.append("/root/.config/qcontrol")
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        resolved = os.path.realpath(candidate)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def _seed_qcontrol_config(sandbox_home: str, source_config_dir: str | None = None) -> str:
+    """Copy the operator's qcontrol config into the sandbox-local HOME."""
+
+    source_config_dir = (
+        os.path.expanduser(source_config_dir)
+        if source_config_dir
+        else _detect_qcontrol_config_dir()
+    )
+    if not source_config_dir:
+        return "skipped (host qcontrol config not found)"
+    if not os.path.isdir(source_config_dir):
+        return "skipped (host qcontrol config not found)"
+
+    dest_config_dir = os.path.join(sandbox_home, ".config", "qcontrol")
+    if _same_path(source_config_dir, dest_config_dir):
+        return "skipped (host and sandbox qcontrol config match)"
+
+    if os.path.exists(dest_config_dir):
+        shutil.rmtree(dest_config_dir)
+    os.makedirs(os.path.dirname(dest_config_dir), exist_ok=True)
+    shutil.copytree(source_config_dir, dest_config_dir)
+    return f"seeded from {source_config_dir}"
+
+
+def _write_backend_managed_file(cfg, path: str, content: str, mode: int = 0o644) -> bool:
+    """Write a backend-managed file using the backend's expected ownership model."""
+
+    if _selected_sandbox_backend(cfg) == "qcontrol":
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
+        os.chmod(path, mode)
+        return True
+    return _sudo_write(content, path, mode=mode)
+
+
+def _read_backend_managed_json(cfg, path: str) -> dict | None:
+    """Read a backend-managed JSON file using the backend's ownership model."""
+
+    if _selected_sandbox_backend(cfg) == "qcontrol":
+        try:
+            with open(path) as f:
+                return _json.load(f)
+        except (OSError, _json.JSONDecodeError):
+            return None
+    return _sudo_read_json(path)
 
 
 def _sudo_read_json(path: str) -> dict | None:
@@ -224,6 +488,7 @@ def setup_sandbox(
         from defenseclaw.logger import Logger
         app.store = Store(app.cfg.audit_db)
         app.logger = Logger(app.store, app.cfg.splunk)
+    backend = _selected_sandbox_backend(app.cfg)
 
     connector = (app.cfg.guardrail.connector or "openclaw").lower()
     if connector != "openclaw" and not disable:
@@ -236,11 +501,12 @@ def setup_sandbox(
         raise SystemExit(1)
 
     if disable:
-        _ensure_sudo_cache()
+        if _backend_uses_native_host_ops(backend):
+            _ensure_sudo_cache()
         _disable_sandbox(app)
         return
 
-    if platform.system() != "Linux":
+    if _backend_uses_native_host_ops(backend) and platform.system() != "Linux":
         click.echo("  ERROR: Sandbox mode requires Linux.", err=True)
         raise SystemExit(1)
 
@@ -254,16 +520,25 @@ def setup_sandbox(
     # Codex-only host.
     _validate_sandbox_connector(app.cfg)
 
-    _ensure_sudo_cache()
+    if _backend_uses_native_host_ops(backend):
+        _ensure_sudo_cache()
 
-    sandbox_home = sandbox_home or app.cfg.openshell.effective_sandbox_home()
+    sandbox_home = _resolve_setup_sandbox_home(app.cfg, sandbox_home)
     data_dir = app.cfg.data_dir
+    runtime_network = resolve_runtime_network(
+        backend,
+        host_ip=host_ip,
+        sandbox_ip=sandbox_ip,
+    )
 
     click.echo()
     ux.section("Configuring sandbox mode")
 
     # 1. Validate prerequisites
-    _validate_sandbox_prerequisites(sandbox_home)
+    if _backend_uses_native_host_ops(backend):
+        _validate_sandbox_prerequisites(sandbox_home)
+    else:
+        _ensure_qcontrol_sandbox_layout(sandbox_home)
 
     # 2. Configure DefenseClaw
     app.cfg.openshell.mode = "standalone"
@@ -275,10 +550,10 @@ def setup_sandbox(
     if no_guardrail:
         app.cfg.guardrail.enabled = False
 
-    app.cfg.gateway.host = sandbox_ip
+    app.cfg.gateway.host = runtime_network.gateway_host
     app.cfg.gateway.port = openclaw_port
     if app.cfg.guardrail.enabled:
-        app.cfg.guardrail.host = host_ip
+        app.cfg.guardrail.host = runtime_network.guardrail_host
     app.cfg.gateway.watcher.enabled = True
     app.cfg.gateway.watcher.skill.enabled = True
     app.cfg.gateway.watcher.skill.take_action = True
@@ -287,20 +562,40 @@ def setup_sandbox(
     app.cfg.claw.config_file = os.path.join(sandbox_home, ".openclaw", "openclaw.json")
 
     click.echo(f"    {ux.bold('openshell.mode:')}       standalone")
+    click.echo(f"    {ux.bold('openshell.backend:')}    {backend}")
     click.echo(f"    {ux.bold('openshell.sandbox_home:')} {sandbox_home}")
     click.echo(f"    {ux.bold('openshell.host_networking:')} {app.cfg.openshell.host_networking}")
-    click.echo(f"    {ux.bold('gateway.host:')}         {sandbox_ip}")
+    click.echo(f"    {ux.bold('gateway.host:')}         {app.cfg.gateway.host}")
     if app.cfg.guardrail.enabled:
-        click.echo(f"    {ux.bold('guardrail.host:')}       {host_ip}")
+        click.echo(f"    {ux.bold('guardrail.host:')}       {app.cfg.guardrail.host}")
     else:
         click.echo(
             f"    {ux.bold('guardrail:')}            disabled (use 'defenseclaw setup guardrail' to enable)"
         )
     click.echo(f"    {ux.bold('claw.home_dir:')}        {app.cfg.claw.home_dir}")
 
-    # 3. Read OpenClaw config (token resolution deferred to after pairing — step 9b).
+    # 3. Seed and read OpenClaw config (token resolution deferred to after pairing — step 9b).
     oc_config = os.path.join(sandbox_home, ".openclaw", "openclaw.json")
-    oc_json = _sudo_read_json(oc_config)
+    if backend == "qcontrol":
+        click.echo(
+            f"    {ux.bold('openclaw state:')}      "
+            f"{_seed_qcontrol_openclaw_state(sandbox_home)}"
+        )
+        click.echo(
+            f"    {ux.bold('qcontrol config:')}     "
+            f"{_seed_qcontrol_config(sandbox_home)}"
+        )
+    oc_json = _read_backend_managed_json(app.cfg, oc_config)
+    if oc_json is None and backend == "qcontrol":
+        _patch_openclaw_gateway(
+            oc_config,
+            openclaw_port,
+            existing_cfg={},
+            host_ip=runtime_network.guardrail_host,
+            bind=runtime_network.openclaw_bind,
+            backend=backend,
+        )
+        oc_json = _read_backend_managed_json(app.cfg, oc_config)
 
     # 4. Install policy template
     _install_policy_template(data_dir, policy)
@@ -311,18 +606,32 @@ def setup_sandbox(
         _generate_resolv_conf(data_dir, dns)
         click.echo(f"    {ux.bold('dns nameservers:')}      {dns}")
     else:
+        dns_backend = "qcontrol" if backend == "qcontrol" else "openshell-sandbox"
         click.echo(
-            f"    {ux.bold('dns:')}                  managed by openshell-sandbox (host networking disabled)"
+            f"    {ux.bold('dns:')}                  managed by {dns_backend} (host networking disabled)"
         )
 
     # 6. Patch sandbox-side OpenClaw config (port + bind + guardrail baseUrl)
     if oc_json is not None:
-        _patch_openclaw_gateway(oc_config, openclaw_port, existing_cfg=oc_json, host_ip=host_ip)
-        click.echo(f"    openclaw.json:        patched (gateway.port={openclaw_port}, gateway.bind=lan)")
+        _patch_openclaw_gateway(
+            oc_config,
+            openclaw_port,
+            existing_cfg=oc_json,
+            host_ip=runtime_network.guardrail_host,
+            bind=runtime_network.openclaw_bind,
+            backend=backend,
+        )
+        click.echo(
+            "    openclaw.json:        patched "
+            f"(gateway.port={openclaw_port}, gateway.bind={runtime_network.openclaw_bind})"
+        )
 
     # 7. Generate systemd unit files
-    _generate_systemd_units(data_dir, sandbox_home, host_ip, sandbox_ip, app.cfg)
-    click.echo(f"    systemd units:        generated in {data_dir}")
+    if _backend_uses_native_host_ops(backend):
+        _generate_systemd_units(data_dir, sandbox_home, host_ip, sandbox_ip, app.cfg)
+        click.echo(f"    systemd units:        generated in {data_dir}")
+    else:
+        click.echo("    systemd units:        skipped (qcontrol backend)")
 
     # 8. Generate launcher scripts
     _generate_launcher_scripts(data_dir, sandbox_home, host_ip, sandbox_ip, app.cfg)
@@ -364,22 +673,24 @@ def setup_sandbox(
     #     user.  Restore sandbox ownership so the OpenClaw process can
     #     read/write them.  Also ensure parent directories (e.g. /root/) have
     #     o+x so the sandbox user can follow the symlink to the real OpenClaw home.
-    oc_target = os.path.realpath(os.path.join(sandbox_home, ".openclaw"))
-    try:
-        subprocess.run(
-            [*_sudo_prefix(), "chown", "-R", "sandbox:sandbox", oc_target],
-            capture_output=True, check=False,
-        )
-    except FileNotFoundError:
-        pass
+    if _backend_uses_native_host_ops(backend):
+        oc_target = os.path.realpath(os.path.join(sandbox_home, ".openclaw"))
+        try:
+            subprocess.run(
+                [*_sudo_prefix(), "chown", "-R", "sandbox:sandbox", oc_target],
+                capture_output=True, check=False,
+            )
+        except FileNotFoundError:
+            pass
 
-    from defenseclaw.commands.cmd_init_sandbox import _ensure_parent_traversal
-    _ensure_parent_traversal(oc_target)
+        from defenseclaw.commands.cmd_init_sandbox import _ensure_parent_traversal
+        _ensure_parent_traversal(oc_target)
 
     # 12. Add invoking user to sandbox group so the gateway watcher can
     #     observe skill/extension directories owned by sandbox:sandbox.
-    _add_user_to_sandbox_group()
-    _grant_watcher_acls(sandbox_home, app.cfg)
+    if _backend_uses_native_host_ops(backend):
+        _add_user_to_sandbox_group()
+        _grant_watcher_acls(sandbox_home, app.cfg)
 
     # 13. Save config
     app.cfg.save()
@@ -390,7 +701,7 @@ def setup_sandbox(
     _stop_host_openclaw()
 
     # 15. Install systemd units and launcher scripts (if systemd present)
-    has_systemd = shutil.which("systemctl") is not None
+    has_systemd = _backend_uses_native_host_ops(backend) and shutil.which("systemctl") is not None
     installed = _install_systemd_units(data_dir) if has_systemd else False
 
     # 16. Generate convenience run-sandbox.sh for non-systemd environments
@@ -398,7 +709,8 @@ def setup_sandbox(
 
     # 17. Fix data_dir ownership — files written by root (systemd units,
     #     scripts, config) should be owned by the invoking user.
-    _fix_data_dir_ownership(data_dir)
+    if _backend_uses_native_host_ops(backend):
+        _fix_data_dir_ownership(data_dir)
 
     ux.banner("Summary")
     ux.ok("Sandbox mode configured successfully.")
@@ -447,14 +759,23 @@ def setup_sandbox(
         click.echo(f"       {data_dir}/gateway.log")
         click.echo(f"       {data_dir}/gateway.jsonl  (structured verdicts/judge/lifecycle)")
     else:
-        ux.subhead("No systemd detected (container/minimal environment).")
+        if _backend_uses_native_host_ops(backend):
+            ux.subhead("No systemd detected (container/minimal environment).")
+        else:
+            ux.subhead("qcontrol backend configured (no native systemd setup required).")
         click.echo()
         ux.section("Next steps")
         click.echo("    1. Start the sandbox manually:")
-        click.echo(f"       sudo {data_dir}/scripts/run-sandbox.sh")
+        if _backend_uses_native_host_ops(backend):
+            click.echo(f"       sudo {data_dir}/scripts/run-sandbox.sh")
+        else:
+            click.echo(f"       {data_dir}/scripts/run-sandbox.sh")
         click.echo()
         click.echo("  Stop:")
-        click.echo(f"       sudo {data_dir}/scripts/run-sandbox.sh stop")
+        if _backend_uses_native_host_ops(backend):
+            click.echo(f"       sudo {data_dir}/scripts/run-sandbox.sh stop")
+        else:
+            click.echo(f"       {data_dir}/scripts/run-sandbox.sh stop")
         click.echo()
         click.echo("  Logs:")
         click.echo(f"       {data_dir}/gateway.log")
@@ -554,6 +875,7 @@ def _restore_openclaw_ownership(data_dir: str, sandbox_home: str) -> None:
 
 def _disable_sandbox(app: AppContext) -> None:
     """Revert to host mode: restore OpenClaw ownership, clean up symlink, reset config."""
+    backend = _selected_sandbox_backend(app.cfg)
     sandbox_home = app.cfg.openshell.effective_sandbox_home()
 
     # Capture current sandbox IPs/port before resetting config.
@@ -564,10 +886,11 @@ def _disable_sandbox(app: AppContext) -> None:
     openclaw_port = int(app.cfg.gateway.port)
 
     # 1. Stop and disable systemd units
-    _disable_systemd_units()
+    if _backend_uses_native_host_ops(backend):
+        _disable_systemd_units()
 
     # 2. Remove iptables rules
-    if app.cfg.openshell.host_networking:
+    if _backend_uses_native_host_ops(backend) and app.cfg.openshell.host_networking:
         _remove_iptables_rules(sandbox_ip, openclaw_port)
 
     # 3. Restore gateway config in openclaw.json BEFORE removing the symlink
@@ -579,7 +902,8 @@ def _disable_sandbox(app: AppContext) -> None:
         _restore_openclaw_gateway(oc_config)
 
     # 4. Restore original OpenClaw ownership and remove symlink
-    _restore_openclaw_ownership(app.cfg.data_dir, sandbox_home)
+    if _backend_uses_native_host_ops(backend):
+        _restore_openclaw_ownership(app.cfg.data_dir, sandbox_home)
 
     app.cfg.openshell.mode = ""
     app.cfg.gateway.host = "127.0.0.1"
@@ -829,6 +1153,8 @@ def _install_guardrail_plugin_to_sandbox(sandbox_home: str) -> None:
 def _patch_openclaw_gateway(
     openclaw_config: str, port: int, *, existing_cfg: dict | None = None,
     host_ip: str = "10.200.0.1",
+    bind: str = "lan",
+    backend: str = "native",
 ) -> bool:
     """Patch gateway port and bind into openclaw.json for sandbox mode.
 
@@ -847,7 +1173,7 @@ def _patch_openclaw_gateway(
     gw = cfg.setdefault("gateway", {})
     gw["mode"] = "local"
     gw["port"] = port
-    gw["bind"] = "lan"
+    gw["bind"] = bind
 
     dc_provider = cfg.get("models", {}).get("providers", {}).get("defenseclaw", {})
     if dc_provider and "baseUrl" in dc_provider:
@@ -857,7 +1183,11 @@ def _patch_openclaw_gateway(
 
     content = _json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
 
-    if _needs_sudo():
+    if backend == "qcontrol":
+        os.makedirs(os.path.dirname(openclaw_config), exist_ok=True)
+        with open(openclaw_config, "w") as f:
+            f.write(content)
+    elif _needs_sudo():
         import tempfile
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
             tmp.write(content)
@@ -869,10 +1199,11 @@ def _patch_openclaw_gateway(
         with open(openclaw_config, "w") as f:
             f.write(content)
 
-    subprocess.run(
-        [*_sudo_prefix(), "chown", "sandbox:sandbox", openclaw_config],
-        capture_output=True, check=False,
-    )
+    if backend != "qcontrol":
+        subprocess.run(
+            [*_sudo_prefix(), "chown", "sandbox:sandbox", openclaw_config],
+            capture_output=True, check=False,
+        )
     return True
 
 
@@ -977,42 +1308,9 @@ def _generate_systemd_units(
     systemd_dir = os.path.join(data_dir, "systemd")
     os.makedirs(systemd_dir, exist_ok=True)
 
-    sandbox_unit = """[Unit]
-Description=OpenShell Sandbox (DefenseClaw-managed)
-Documentation=https://github.com/defenseclaw/defenseclaw
-After=network.target
-
-[Service]
-Type=exec
-ExecStartPre=/usr/local/lib/defenseclaw/pre-sandbox.sh
-ExecStart=/usr/local/lib/defenseclaw/start-sandbox.sh
-ExecStartPost=/usr/local/lib/defenseclaw/post-sandbox.sh
-ExecStopPost=/usr/local/lib/defenseclaw/cleanup-sandbox.sh
-
-Restart=always
-RestartSec=30
-RestartMaxDelaySec=120
-
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=openshell-sandbox
-
-[Install]
-WantedBy=defenseclaw-sandbox.target
-"""
-
-    target_unit = """[Unit]
-Description=DefenseClaw Sandbox
-Wants=openshell-sandbox.service
-
-[Install]
-WantedBy=multi-user.target
-"""
-
-    with open(os.path.join(systemd_dir, "openshell-sandbox.service"), "w") as f:
-        f.write(sandbox_unit)
-    with open(os.path.join(systemd_dir, "defenseclaw-sandbox.target"), "w") as f:
-        f.write(target_unit)
+    for name, content in render_native_systemd_units().items():
+        with open(os.path.join(systemd_dir, name), "w") as f:
+            f.write(content)
 
 
 def _install_systemd_units(data_dir: str) -> bool:
@@ -1080,300 +1378,24 @@ def _generate_launcher_scripts(
     scripts_dir = os.path.join(data_dir, "scripts")
     os.makedirs(scripts_dir, exist_ok=True)
 
-    host_networking = cfg.openshell.host_networking
-    guardrail_enabled = cfg.guardrail.enabled
+    inputs = build_backend_inputs(
+        cfg,
+        data_dir=data_dir,
+        sandbox_home=sandbox_home,
+        host_ip=host_ip,
+        sandbox_ip=sandbox_ip,
+        openclaw_binary=_find_openclaw_binary(),
+    )
+    scripts, start_openclaw = render_launcher_scripts(inputs)
 
-    api_port = int(cfg.gateway.api_port)
-    guardrail_port = int(cfg.guardrail.port)
-    openclaw_port = int(cfg.gateway.port)
-
-    q_sandbox_home = shlex.quote(sandbox_home)
-    q_data_dir = shlex.quote(data_dir)
-    q_host_ip = shlex.quote(host_ip)
-
-    pre_sandbox = f"""#!/bin/bash
-set -euo pipefail
-
-SANDBOX_HOME={q_sandbox_home}
-OC_LINK="$SANDBOX_HOME/.openclaw"
-
-# Resolve the real OpenClaw home (follows symlink)
-if [ -L "$OC_LINK" ]; then
-    OC_REAL=$(readlink "$OC_LINK")
-else
-    OC_REAL="$OC_LINK"
-fi
-
-# Ensure parent directories are traversable (o+x) so the sandbox user
-# can follow the symlink. /root/ is typically 700 which blocks access.
-dir=$(dirname "$OC_REAL")
-while [ "$dir" != "/" ] && [ -n "$dir" ]; do
-    perms=$(stat -c %a "$dir" 2>/dev/null || echo "")
-    if [ -n "$perms" ]; then
-        other_x=$((perms % 10))
-        if [ $((other_x & 1)) -eq 0 ]; then
-            chmod o+x "$dir"
-            echo "Added o+x to $dir"
-        fi
-    fi
-    dir=$(dirname "$dir")
-done
-
-# Fix ownership — ensure sandbox user owns everything under OpenClaw home
-chown -R sandbox:sandbox "$OC_REAL" 2>/dev/null || true
-
-# Also fix /home/sandbox/.openclaw (the actual home dir, not just symlink target).
-# Node.js uses atomic writes (write-to-temp then rename) which bypass default
-# ACLs entirely, and explicit open(path, 0600) resets the ACL mask to ---.
-# Both patterns require a blanket fix-up on every startup.
-_fix_acls() {{
-    local target="$1"
-    [ -d "$target" ] || return 0
-    chown -R sandbox:sandbox "$target" 2>/dev/null || true
-    setfacl -R -m u:sandbox:rwX "$target" 2>/dev/null || true
-    setfacl -R -d -m u:sandbox:rwX "$target" 2>/dev/null || true
-    setfacl -R -m m::rwx "$target" 2>/dev/null || true
-    setfacl -R -d -m m::rwx "$target" 2>/dev/null || true
-}}
-
-if command -v setfacl >/dev/null 2>&1; then
-    _fix_acls "$OC_REAL"
-    # Sandbox home may differ from symlink target (e.g. /home/sandbox/.openclaw
-    # is a real dir while OC_REAL points to /root/.openclaw).
-    if [ "$SANDBOX_HOME/.openclaw" != "$OC_REAL" ] && [ -d "$SANDBOX_HOME/.openclaw" ]; then
-        _fix_acls "$SANDBOX_HOME/.openclaw"
-    fi
-    # Parent traversal via ACL (targeted — doesn't open /root to all users)
-    dir="$OC_REAL"
-    while [ "$dir" != "/" ] && [ -n "$dir" ]; do
-        dir=$(dirname "$dir")
-        setfacl -m u:sandbox:rx "$dir" 2>/dev/null || true
-    done
-fi
-
-for ns in $(ip netns list 2>/dev/null | grep -E 'sandbox|openshell' | awk '{{print $1}}'); do
-    ip netns delete "$ns" 2>/dev/null && echo "Cleaned orphan namespace: $ns"
-done
-
-for veth in $(ip link show 2>/dev/null | grep -oP 'veth-h-\\S+(?=@)'); do
-    ip link delete "$veth" 2>/dev/null && echo "Cleaned stale veth: $veth"
-done
-
-find "$SANDBOX_HOME/.openclaw/agents/" -name "*.lock" -delete 2>/dev/null || true
-
-if [ -f "$SANDBOX_HOME/.openclaw/gateway.pid" ]; then
-    pid=$(cat "$SANDBOX_HOME/.openclaw/gateway.pid")
-    if ! (kill -0 "$pid" 2>/dev/null && \\
-          grep -q openshell "/proc/$pid/cmdline" 2>/dev/null); then
-        rm -f "$SANDBOX_HOME/.openclaw/gateway.pid"
-        echo "Cleaned stale PID file (pid=$pid)"
-    fi
-fi
-"""
-
-    # start-sandbox.sh: conditionally mount resolv.conf for DNS
-    if host_networking:
-        start_sandbox_body = """\
-exec unshare --mount -- bash -c '
-    mount --bind '"$RESOLV_FILE"' /etc/resolv.conf
-    exec openshell-sandbox \\
-        --policy-rules '"$POLICY_REGO"' \\
-        --policy-data '"$POLICY_DATA"' \\
-        --log-level info \\
-        --timeout 0 \\
-        -w '"$SANDBOX_HOME"' \\
-        -- '"$SANDBOX_HOME"'/start-openclaw.sh
-'
-"""
-    else:
-        start_sandbox_body = f"""\
-exec openshell-sandbox \\
-    --policy-rules "$POLICY_REGO" \\
-    --policy-data "$POLICY_DATA" \\
-    --log-level info \\
-    --timeout 0 \\
-    -w {q_sandbox_home} \\
-    -- {q_sandbox_home}/start-openclaw.sh
-"""
-
-    start_sandbox = f"""#!/bin/bash
-set -euo pipefail
-
-DEFENSECLAW_DIR={q_data_dir}
-RESOLV_FILE="$DEFENSECLAW_DIR/sandbox-resolv.conf"
-POLICY_REGO="$DEFENSECLAW_DIR/openshell-policy.rego"
-POLICY_DATA="$DEFENSECLAW_DIR/openshell-policy.yaml"
-SANDBOX_HOME={q_sandbox_home}
-
-{start_sandbox_body}"""
-
-    # post-sandbox.sh: conditionally inject DNS and guardrail iptables rules
-    needs_iptables = host_networking or guardrail_enabled
-
-    if needs_iptables:
-        iptables_rules = ""
-
-        if host_networking:
-            iptables_rules += """
-for ns in $(grep '^nameserver' "$DEFENSECLAW_DIR/sandbox-resolv.conf" | awk '{print $2}'); do
-    $NSENTER iptables -I OUTPUT 1 -p udp -d "$ns" --dport 53 -j ACCEPT 2>/dev/null || true
-done
-"""
-
-        if guardrail_enabled:
-            iptables_rules += """
-$NSENTER iptables -I OUTPUT 1 -p tcp -d "$HOST_IP" --dport "$API_PORT" -j ACCEPT 2>/dev/null || true
-$NSENTER iptables -I OUTPUT 1 -p tcp -d "$HOST_IP" \\
-    --dport "$GUARDRAIL_PORT" -j ACCEPT 2>/dev/null || true
-"""
-
-        masquerade_block = ""
-        if host_networking:
-            masquerade_block = """
-# MASQUERADE DNS on the HOST side so responses from external nameservers
-# route back to the sandbox IP (10.200.0.x).  Scoped to UDP port 53 only —
-# all other sandbox traffic goes through the OPA proxy.
-iptables -t nat -C POSTROUTING -s 10.200.0.0/24 -p udp --dport 53 -j MASQUERADE 2>/dev/null || \\
-    iptables -t nat -A POSTROUTING -s 10.200.0.0/24 -p udp --dport 53 -j MASQUERADE 2>/dev/null || true
-
-# Allow DNAT from localhost to non-loopback addresses (required for UI forwarding).
-sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1 || true
-
-# Forward localhost:OPENCLAW_PORT to the sandbox so the UI is accessible
-# from the host without SSH tunneling. Only local processes can reach this
-# (OUTPUT chain, not PREROUTING).
-iptables -t nat -C OUTPUT -d 127.0.0.1 -p tcp --dport "$OPENCLAW_PORT" \\
-    -j DNAT --to-destination "$SANDBOX_IP:$OPENCLAW_PORT" 2>/dev/null || \\
-    iptables -t nat -A OUTPUT -d 127.0.0.1 -p tcp --dport "$OPENCLAW_PORT" \\
-    -j DNAT --to-destination "$SANDBOX_IP:$OPENCLAW_PORT" 2>/dev/null || true
-iptables -t nat -C POSTROUTING -d "$SANDBOX_IP" -p tcp --dport "$OPENCLAW_PORT" \\
-    -j MASQUERADE 2>/dev/null || \\
-    iptables -t nat -A POSTROUTING -d "$SANDBOX_IP" -p tcp --dport "$OPENCLAW_PORT" \\
-    -j MASQUERADE 2>/dev/null || true
-"""
-
-        post_sandbox = f"""#!/bin/bash
-set -euo pipefail
-
-DEFENSECLAW_DIR={q_data_dir}
-HOST_IP={q_host_ip}
-SANDBOX_IP={shlex.quote(sandbox_ip)}
-API_PORT={api_port}
-GUARDRAIL_PORT={guardrail_port}
-OPENCLAW_PORT={openclaw_port}
-
-# Wait for the veth pair to come up
-for i in $(seq 1 30); do
-    if ip addr show | grep -q "$HOST_IP"; then
-        break
-    fi
-    sleep 1
-done
-
-if ! ip addr show | grep -q "$HOST_IP"; then
-    echo "WARNING: veth pair not detected — openshell-sandbox manages networking internally" >&2
-fi
-
-# Resolve a command prefix for running iptables in the sandbox network
-# namespace.  Try 'ip netns exec' first (works on real Linux hosts where
-# openshell-sandbox registers the namespace under /var/run/netns/).  Fall
-# back to 'nsenter --target <pid> --net' which works even in Docker where
-# the namespace bind-mount may not be visible.
-NSENTER=""
-
-NS=$(ip netns list 2>/dev/null | grep -E 'sandbox|openshell' | awk '{{print $1}}' | head -1)
-if [ -n "$NS" ] && ip netns exec "$NS" true 2>/dev/null; then
-    NSENTER="ip netns exec $NS"
-else
-    for pid in $(pgrep -f openshell-sandbox 2>/dev/null); do
-        child=$(pgrep -P "$pid" 2>/dev/null | head -1)
-        if [ -n "$child" ]; then
-            NSENTER="nsenter --target $child --net"
-            break
-        fi
-    done
-fi
-
-if [ -z "$NSENTER" ]; then
-    echo "NOTE: sandbox namespace not accessible — OPA proxy handles network policy"
-    exit 0
-fi
-{iptables_rules}
-echo "Injected iptables rules via $NSENTER"
-{masquerade_block}"""
-    else:
-        post_sandbox = """#!/bin/bash
-# No iptables rules needed (DNS override and guardrail both disabled)
-exit 0
-"""
-
-    cleanup_iptables = ""
-    if host_networking:
-        cleanup_iptables = f"""
-# Remove UI port forwarding rules
-iptables -t nat -D OUTPUT -d 127.0.0.1 -p tcp --dport {openclaw_port} \\
-    -j DNAT --to-destination {sandbox_ip}:{openclaw_port} 2>/dev/null || true
-iptables -t nat -D POSTROUTING -d {sandbox_ip} -p tcp --dport {openclaw_port} \\
-    -j MASQUERADE 2>/dev/null || true
-
-# Remove DNS MASQUERADE
-iptables -t nat -D POSTROUTING -s 10.200.0.0/24 -p udp --dport 53 -j MASQUERADE 2>/dev/null || true
-
-# Restore route_localnet
-sysctl -w net.ipv4.conf.all.route_localnet=0 >/dev/null 2>&1 || true
-"""
-
-    cleanup_sandbox = f"""#!/bin/bash
-{cleanup_iptables}
-for ns in $(ip netns list 2>/dev/null | grep -E 'sandbox|openshell' | awk '{{print $1}}'); do
-    ip netns delete "$ns" 2>/dev/null && echo "Cleaned orphan namespace: $ns"
-done
-
-for veth in $(ip link show 2>/dev/null | grep -oP 'veth-h-\\S+(?=@)'); do
-    ip link delete "$veth" 2>/dev/null && echo "Cleaned stale veth: $veth"
-done
-"""
-
-    # start-openclaw.sh: conditionally include DNS wait loop
-    if host_networking:
-        dns_wait = """\
-
-# Wait for DNS — iptables rules are injected by post-sandbox.sh after
-# the network namespace is created, so DNS may not work immediately.
-for i in $(seq 1 30); do
-    python3 -c "import socket; socket.getaddrinfo('api.telegram.org', 443)" 2>/dev/null && break
-    sleep 1
-done
-"""
-    else:
-        dns_wait = ""
-
-    openclaw_bin = _find_openclaw_binary()
-    q_openclaw_bin = shlex.quote(openclaw_bin)
-
-    start_openclaw = f"""#!/bin/bash
-set -euo pipefail
-
-export HTTPS_PROXY=http://{q_host_ip}:3128
-export HTTP_PROXY=http://{q_host_ip}:3128
-export NO_PROXY={q_host_ip}"${{NO_PROXY:+,$NO_PROXY}}"
-{dns_wait}
-exec {q_openclaw_bin} gateway run
-"""
-
-    for name, content in [
-        ("pre-sandbox.sh", pre_sandbox),
-        ("start-sandbox.sh", start_sandbox),
-        ("post-sandbox.sh", post_sandbox),
-        ("cleanup-sandbox.sh", cleanup_sandbox),
-    ]:
+    for name, content in scripts.items():
         path = os.path.join(scripts_dir, name)
         with open(path, "w") as f:
             f.write(content)
         os.chmod(path, 0o755)
 
     oc_script = os.path.join(sandbox_home, "start-openclaw.sh")
-    if not _sudo_write(start_openclaw, oc_script, mode=0o755):
+    if not _write_backend_managed_file(cfg, oc_script, start_openclaw, mode=0o755):
         click.echo(f"  WARNING: Could not write {oc_script}. Create it manually.", err=True)
 
 
@@ -1383,191 +1405,30 @@ def _generate_run_sandbox_script(data_dir: str, host_ip: str, cfg) -> None:
     os.makedirs(scripts_dir, exist_ok=True)
 
     gateway_bin = shutil.which("defenseclaw-gateway") or "defenseclaw-gateway"
-    api_bind = host_ip
-    api_port = int(cfg.gateway.api_port)
-
-    q_gateway_bin = shlex.quote(gateway_bin)
-    q_api_bind = shlex.quote(api_bind)
-
-    script = f"""#!/bin/bash
-set -euo pipefail
-
-SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
-DATA_DIR="$(dirname "$SCRIPTS_DIR")"
-PIDFILE="$DATA_DIR/sandbox.pids"
-ACL_FIXER_PID=""
-
-# ---------------------------------------------------------------------------
-# kill_tree PID — recursively kill a process and all its descendants.
-# Walks children depth-first so leaves die before parents, preventing zombies
-# from being reparented to PID 1.
-# ---------------------------------------------------------------------------
-kill_tree() {{
-    local pid=$1 sig=${{2:-TERM}}
-    local children
-    children=$(ps -o pid= --ppid "$pid" 2>/dev/null || true)
-    for child in $children; do
-        kill_tree "$child" "$sig"
-    done
-    kill -"$sig" "$pid" 2>/dev/null || true
-}}
-
-stop_sandbox() {{
-    echo "Stopping sandbox processes..."
-
-    # 1. Kill the ACL fixer first (lightweight, no children)
-    if [ -n "$ACL_FIXER_PID" ] && kill -0 "$ACL_FIXER_PID" 2>/dev/null; then
-        kill "$ACL_FIXER_PID" 2>/dev/null || true
-        wait "$ACL_FIXER_PID" 2>/dev/null || true
-        echo "  stopped acl-fixer (pid $ACL_FIXER_PID)"
-    fi
-
-    # 2. Kill tracked processes and their entire process trees
-    if [ -f "$PIDFILE" ]; then
-        while read -r pid name; do
-            if kill -0 "$pid" 2>/dev/null; then
-                kill_tree "$pid" TERM
-                echo "  sent SIGTERM to $name tree (pid $pid)"
-            fi
-        done < "$PIDFILE"
-
-        # Give processes 3 seconds to exit gracefully
-        sleep 3
-
-        # Escalate to SIGKILL for anything still alive
-        while read -r pid name; do
-            if kill -0 "$pid" 2>/dev/null; then
-                kill_tree "$pid" KILL
-                echo "  sent SIGKILL to $name tree (pid $pid)"
-            fi
-        done < "$PIDFILE"
-
-        # Reap all children to prevent zombies
-        while read -r pid name; do
-            wait "$pid" 2>/dev/null || true
-        done < "$PIDFILE"
-
-        rm -f "$PIDFILE"
-    fi
-
-    # 3. Kill any orphaned sandbox-related processes not tracked in the PID file.
-    #    These can accumulate when previous runs used an older stop mechanism
-    #    or when the script was killed without cleanup.
-    _kill_strays() {{
-        local pat="$1"
-        local pids
-        pids=$(pgrep -f "$pat" 2>/dev/null || true)
-        for p in $pids; do
-            # Don't kill ourselves or our parent
-            [ "$p" = "$$" ] && continue
-            [ "$p" = "$PPID" ] && continue
-            kill "$p" 2>/dev/null && echo "  killed stray $pat (pid $p)"
-        done
-    }}
-    _kill_strays openshell-sandbox
-    _kill_strays defenseclaw-gateway
-    _kill_strays "openclaw$"
-    _kill_strays openclaw-gateway
-    _kill_strays "dmesg --follow"
-
-    # 4. Clean up network namespace and veth pairs
-    "$SCRIPTS_DIR/cleanup-sandbox.sh" 2>/dev/null || true
-
-    # 5. Reap any remaining background jobs (ACL fixer, etc.)
-    wait 2>/dev/null || true
-
-    echo "Sandbox stopped."
-}}
-
-if [ "${{1:-}}" = "stop" ]; then
-    stop_sandbox
-    exit 0
-fi
-
-if [ "$(id -u)" -ne 0 ]; then
-    echo "ERROR: run-sandbox.sh requires root" >&2
-    exit 1
-fi
-
-trap 'stop_sandbox; exit 0' EXIT INT TERM
-
-rm -f "$PIDFILE"
-
-# 1. Clean stale state
-echo "==> Cleaning stale state..."
-"$SCRIPTS_DIR/pre-sandbox.sh"
-
-# 2. Start openshell-sandbox in background
-echo "==> Starting openshell-sandbox..."
-"$SCRIPTS_DIR/start-sandbox.sh" &
-SANDBOX_PID=$!
-echo "$SANDBOX_PID openshell-sandbox" >> "$PIDFILE"
-echo "  openshell-sandbox started (pid $SANDBOX_PID)"
-
-# 3. Wait for sandbox namespace to appear
-echo "==> Waiting for sandbox namespace..."
-for i in $(seq 1 30); do
-    if ! kill -0 "$SANDBOX_PID" 2>/dev/null; then
-        echo "ERROR: openshell-sandbox exited prematurely" >&2
-        wait "$SANDBOX_PID" 2>/dev/null
-        exit 1
-    fi
-    if ip netns list 2>/dev/null | grep -qE 'sandbox|openshell'; then
-        break
-    fi
-    sleep 1
-done
-
-if ! ip netns list 2>/dev/null | grep -qE 'sandbox|openshell'; then
-    echo "ERROR: sandbox namespace not created after 30s" >&2
-    exit 1
-fi
-echo "  namespace ready"
-
-# 4. Inject iptables rules
-echo "==> Injecting iptables rules..."
-"$SCRIPTS_DIR/post-sandbox.sh"
-
-# 5. Start defenseclaw-gateway
-echo "==> Starting defenseclaw-gateway..."
-{q_gateway_bin} &
-GATEWAY_PID=$!
-echo "$GATEWAY_PID defenseclaw-gateway" >> "$PIDFILE"
-echo "  defenseclaw-gateway started (pid $GATEWAY_PID)"
-
-sleep 2
-
-# 6. Health check
-if curl -sf "http://{q_api_bind}:{api_port}/health" -o /dev/null 2>/dev/null; then
-    echo ""
-    echo "==> Sandbox is running"
-    echo "    sidecar health: http://{q_api_bind}:{api_port}/health"
-    echo "    stop with:      $SCRIPTS_DIR/run-sandbox.sh stop"
-    echo ""
-else
-    echo "WARNING: sidecar health check failed (http://{q_api_bind}:{api_port}/health)" >&2
-fi
-
-# 7. Background ACL fixer — OpenClaw uses atomic writes (write-to-temp then
-# rename) which bypass POSIX default ACLs, and explicit open(path, 0600)
-# resets the ACL mask to ---.  This loop periodically re-applies correct ACLs
-# so the sandbox user can always read/write OpenClaw config and extensions.
-_fix_sandbox_acls() {{
-    while kill -0 "$SANDBOX_PID" 2>/dev/null; do
-        sleep 5
-        for d in /root/.openclaw /home/sandbox/.openclaw; do
-            [ -d "$d" ] || continue
-            setfacl -R -m u:sandbox:rwX "$d" 2>/dev/null || true
-            setfacl -R -m m::rwx "$d" 2>/dev/null || true
-        done
-    done
-}}
-_fix_sandbox_acls &
-ACL_FIXER_PID=$!
-
-# Keep running until signalled
-wait
-"""
+    inputs = build_backend_inputs(
+        cfg,
+        data_dir=data_dir,
+        sandbox_home=cfg.openshell.effective_sandbox_home()
+        if hasattr(cfg.openshell, "effective_sandbox_home")
+        else getattr(cfg.openshell, "sandbox_home", "/home/sandbox") or "/home/sandbox",
+        host_ip=host_ip,
+        sandbox_ip=(
+            getattr(cfg.gateway, "host", "")
+            if getattr(cfg.gateway, "host", "") not in ("", "127.0.0.1", "localhost")
+            else "127.0.0.1"
+        ),
+        openclaw_binary=_find_openclaw_binary(),
+    )
+    runtime_network = resolve_runtime_network(
+        inputs.backend,
+        host_ip=host_ip,
+        sandbox_ip=inputs.sandbox_ip,
+    )
+    script = render_run_sandbox_script(
+        inputs,
+        gateway_bin=gateway_bin,
+        api_bind=runtime_network.guardrail_host,
+    )
 
     path = os.path.join(scripts_dir, "run-sandbox.sh")
     with open(path, "w") as f:

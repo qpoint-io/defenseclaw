@@ -20,12 +20,11 @@ import (
 )
 
 // TestResolveWatcherDirs_PerConnectorMatrix is the C4 / S1.3 matrix
-// test the plan calls for: prove that for every built-in connector,
-// runWatcher's dir-resolution helper actually pulls the directories
-// from that connector's ComponentScanner — not from a hardcoded
-// OpenClaw fallback. This is what guarantees the "watcher follows
-// the active connector" promise across openclaw / zeptoclaw /
-// claudecode / codex.
+// test the plan calls for: prove that the connectors with static
+// component-owned install surfaces pull watcher directories from
+// ComponentScanner rather than silently falling back to OpenClaw
+// defaults. OpenClaw itself is excluded from this matrix because its
+// configured claw.home_dir is authoritative in qcontrol mode.
 //
 // Each row asserts:
 //  1. resolveWatcherDirs returned watcherDirsFromConnector for both
@@ -43,12 +42,6 @@ func TestResolveWatcherDirs_PerConnectorMatrix(t *testing.T) {
 		expectSkillFrag  string // substring expected in at least one skill dir
 		expectPluginFrag string // substring expected in at least one plugin dir
 	}{
-		{
-			name:             "openclaw",
-			ctor:             func() connector.Connector { return connector.NewOpenClawConnector() },
-			expectSkillFrag:  filepath.Join(".openclaw", "workspace", "skills"),
-			expectPluginFrag: filepath.Join(".openclaw", "extensions"),
-		},
 		{
 			name:             "zeptoclaw",
 			ctor:             func() connector.Connector { return connector.NewZeptoClawConnector() },
@@ -98,6 +91,44 @@ func TestResolveWatcherDirs_PerConnectorMatrix(t *testing.T) {
 					pluginDirs, tc.expectPluginFrag)
 			}
 		})
+	}
+}
+
+// TestResolveWatcherDirs_OpenClawUsesConfiguredHome pins the qcontrol case:
+// OpenClaw watcher targets must honor cfg.Claw.HomeDir rather than the
+// sidecar process HOME. Without this, the watcher follows the host-scoped
+// ~/.openclaw tree and misses the portable sandbox-local OpenClaw state.
+func TestResolveWatcherDirs_OpenClawUsesConfiguredHome(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.DefaultConfig()
+	cfg.Claw.HomeDir = "/tmp/qcontrol-sandbox/.openclaw"
+	cfg.Claw.ConfigFile = "/tmp/qcontrol-sandbox/.openclaw/openclaw.json"
+	cfg.Guardrail.Connector = "openclaw"
+
+	wcfg := config.GatewayWatcherConfig{}
+	wcfg.Skill.Enabled = true
+	wcfg.Plugin.Enabled = true
+
+	conn := connector.NewOpenClawConnector()
+	skillDirs, pluginDirs, src := resolveWatcherDirs(cfg, conn, wcfg)
+
+	if src.Skill != watcherDirsFromDefault {
+		t.Errorf("skill source = %q, want %q (OpenClaw should honor cfg.Claw.HomeDir)",
+			src.Skill, watcherDirsFromDefault)
+	}
+	if src.Plugin != watcherDirsFromDefault {
+		t.Errorf("plugin source = %q, want %q", src.Plugin, watcherDirsFromDefault)
+	}
+
+	wantSkill := filepath.Join("/tmp/qcontrol-sandbox/.openclaw", "workspace", "skills")
+	if !anyContains(skillDirs, wantSkill) {
+		t.Errorf("skill dirs %v do not contain %q", skillDirs, wantSkill)
+	}
+
+	wantPlugin := filepath.Join("/tmp/qcontrol-sandbox/.openclaw", "extensions")
+	if !anyContains(pluginDirs, wantPlugin) {
+		t.Errorf("plugin dirs %v do not contain %q", pluginDirs, wantPlugin)
 	}
 }
 

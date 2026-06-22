@@ -1034,6 +1034,21 @@ class TestOpenShellSandboxFields(unittest.TestCase):
         self.assertEqual(oc.version, DEFAULT_OPENSHELL_VERSION)
         self.assertEqual(oc.effective_version(), DEFAULT_OPENSHELL_VERSION)
 
+    def test_default_backend(self):
+        oc = OpenShellConfig()
+        self.assertEqual(oc.backend, "native")
+        self.assertEqual(oc.effective_backend(), "native")
+        self.assertEqual(oc.effective_backend_binary(), "openshell-sandbox")
+
+    def test_qcontrol_backend_default_binary(self):
+        oc = OpenShellConfig(backend="qcontrol")
+        self.assertEqual(oc.effective_backend(), "qcontrol")
+        self.assertEqual(oc.effective_backend_binary(), "qcontrol")
+
+    def test_custom_backend_binary(self):
+        oc = OpenShellConfig(backend="qcontrol", backend_binary="/opt/qcontrol/bin/qcontrol")
+        self.assertEqual(oc.effective_backend_binary(), "/opt/qcontrol/bin/qcontrol")
+
     def test_custom_version(self):
         oc = OpenShellConfig(version="0.7.0")
         self.assertEqual(oc.effective_version(), "0.7.0")
@@ -1066,6 +1081,7 @@ class TestOpenShellSandboxFields(unittest.TestCase):
 
     def test_merge_openshell_none(self):
         oc = _merge_openshell(None)
+        self.assertEqual(oc.backend, "native")
         self.assertEqual(oc.version, DEFAULT_OPENSHELL_VERSION)
         self.assertEqual(oc.sandbox_home, DEFAULT_SANDBOX_HOME)
         self.assertIsNone(oc.auto_pair)
@@ -1073,11 +1089,15 @@ class TestOpenShellSandboxFields(unittest.TestCase):
     def test_merge_openshell_with_data(self):
         oc = _merge_openshell({
             "mode": "standalone",
+            "backend": "qcontrol",
+            "backend_binary": "/tmp/qcontrol",
             "version": "0.7.0",
             "sandbox_home": "/opt/sandbox",
             "auto_pair": False,
         })
         self.assertEqual(oc.mode, "standalone")
+        self.assertEqual(oc.backend, "qcontrol")
+        self.assertEqual(oc.backend_binary, "/tmp/qcontrol")
         self.assertEqual(oc.version, "0.7.0")
         self.assertEqual(oc.sandbox_home, "/opt/sandbox")
         self.assertFalse(oc.auto_pair)
@@ -1088,6 +1108,8 @@ class TestOpenShellSandboxFields(unittest.TestCase):
             cfg_data = {
                 "openshell": {
                     "mode": "standalone",
+                    "backend": "qcontrol",
+                    "backend_binary": "/tmp/qcontrol",
                     "version": "0.7.0",
                     "sandbox_home": "/opt/sandbox",
                     "auto_pair": False,
@@ -1100,6 +1122,8 @@ class TestOpenShellSandboxFields(unittest.TestCase):
                 mock_dp.return_value = Path(tmpdir)
                 cfg = load()
                 self.assertEqual(cfg.openshell.mode, "standalone")
+                self.assertEqual(cfg.openshell.backend, "qcontrol")
+                self.assertEqual(cfg.openshell.backend_binary, "/tmp/qcontrol")
                 self.assertEqual(cfg.openshell.version, "0.7.0")
                 self.assertEqual(cfg.openshell.sandbox_home, "/opt/sandbox")
                 self.assertFalse(cfg.openshell.auto_pair)

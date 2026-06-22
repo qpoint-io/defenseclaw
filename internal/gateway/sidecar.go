@@ -707,13 +707,24 @@ type watcherDirSources struct {
 // ComponentTargets actually flowed through to the watcher rather
 // than silently falling back to config defaults.
 //
+// OpenClaw is the one special case: its config-derived defaults are the
+// authoritative watcher targets because they honor cfg.Claw.HomeDir and the
+// portable sandbox-local home used by sandboxes like qcontrol. The connector's static
+// ComponentTargets use the sidecar process HOME and would misroute the watcher
+// back to the host-scoped ~/.openclaw tree.
+//
 // `conn` may be nil; that mirrors the runWatcher path where the
 // resolveActiveConnector failure is logged and we fall through to
 // cfg defaults. A nil `conn` skips the connector branch entirely.
 func resolveWatcherDirs(cfg *config.Config, conn connector.Connector, wcfg config.GatewayWatcherConfig) (skillDirs []string, pluginDirs []string, src watcherDirSources) {
 	var compTargets map[string][]string
 	if conn != nil {
-		if scanner, ok := conn.(connector.ComponentScanner); ok && scanner.SupportsComponentScanning() {
+		if strings.EqualFold(conn.Name(), "openclaw") {
+			// OpenClaw watcher paths must come from cfg.{Skill,Plugin}Dirs()
+			// so portable sandbox homes override the host HOME-derived
+			// connector defaults.
+			compTargets = nil
+		} else if scanner, ok := conn.(connector.ComponentScanner); ok && scanner.SupportsComponentScanning() {
 			compTargets = scanner.ComponentTargets("")
 		}
 	}
